@@ -293,8 +293,10 @@ pub enum Outcome {
 /// 2-8: the wrapper on the command itself only ever says `Failure::Mechanism`;
 /// this is the one place that reads what SEND DIAGNOSTIC left behind
 pub fn diagnosed(sense: &Sense) -> Failure {
-    match (sense.key, sense.asc, sense.ascq) {
-        (0x01, 0x61, 0x02) => Failure::OutOfFocus,
+    match from_sense(sense) {
+        Outcome::Failed(
+            failure @ (Failure::OutOfFocus | Failure::Feed | Failure::Hardware | Failure::Medium),
+        ) => failure,
         _ => Failure::Mechanism,
     }
 }

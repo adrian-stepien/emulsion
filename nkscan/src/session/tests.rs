@@ -118,6 +118,92 @@ fn ls5000() -> Session {
     session
 }
 
+#[test]
+fn checking_for_loaded_film_reads_a_pending_mechanical_diagnostic() {
+    let mut commands = [0x00, 0x1d].into_iter();
+    let mut session = ls5000();
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        assert_eq!(Some(cdb[0]), commands.next());
+        assert!(matches!(data, Data::None));
+        let (key, asc, ascq) = if cdb[0] == 0x00 {
+            (0x02, 0x04, 0x02)
+        } else {
+            (0x04, 0x53, 0x00)
+        };
+        Completion {
+            status: Status::CheckCondition,
+            transferred: 0,
+            sense: Some(Sense {
+                key,
+                asc,
+                ascq,
+                tsc: Some(0),
+                ili: false,
+                information: None,
+                raw: Vec::new(),
+            }),
+        }
+    }));
+    let Err(Error::Device(fault)) = block_on(session.media_loaded()) else {
+        panic!("expected the scanner fault");
+    };
+    assert!(matches!(
+        *fault,
+        Fault::Reported(Failure::Feed, Some(Sense { asc: 0x53, .. }))
+    ));
+}
+
+fn reply_with_windows(buf: &mut [u8], windows: &mut Vec<crate::protocol::window::Window>) {
+    use crate::protocol::window::{self, SetWindowHeader};
+
+    let mut reply = SetWindowHeader {
+        descriptor_length: window::LENGTH as u16,
+    }
+    .to_bytes()
+    .to_vec();
+    let length = (reply.len() - 2 + window::LENGTH * windows.len()) as u16;
+    reply[..2].copy_from_slice(&length.to_be_bytes());
+    for window in windows.iter() {
+        reply.extend(window.to_bytes());
+    }
+    if buf.len() > window::HEADER {
+        windows.clear();
+    }
+    buf.copy_from_slice(&reply[..buf.len()]);
+}
+
+#[test]
+fn an_unstaged_connection_does_not_reapply_windows_or_move_the_lens() {
+    use crate::protocol::window::Window;
+
+    let mut replay = probe::tests::Replay(probe::tests::pages("ls50"));
+    let held = Window::try_from(
+        include_bytes!("../../tests/fixtures/thumbnail_window/ls50/window_1.bin").as_slice(),
+    )
+    .unwrap();
+    let mut windows = vec![held];
+    let unit = Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (cdb[0], data) {
+            (0x12, data) => return replay.answer(cdb, data),
+            (0x25, Data::In(buf)) => {
+                reply_with_windows(buf, &mut windows);
+                buf.len()
+            }
+            (0x15, Data::Out(list)) => list.len(),
+            (0 | 0x16 | 0x17, Data::None) => 0,
+            _ => panic!("unexpected command while connecting {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    });
+    let mut session = block_on(Session::open_unstaged(Box::new(unit))).unwrap();
+    assert!(block_on(session.media_loaded()).unwrap());
+    block_on(session.close()).unwrap();
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn checking_film_after_a_failed_abort_closes_the_old_pass_first() {

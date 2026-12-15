@@ -13,9 +13,9 @@ use crate::{
             other::Features,
             set_window::{ScanMode, SetWindowFunction},
         },
-        cdbs::Inquiry,
-        model::Quirks,
-        sense::{Fault, Outcome, interpret},
+        cdbs::{Inquiry, TestUnitReady},
+        model::{Model, Quirks},
+        sense::{Fault, Intervention, Outcome, Refusal, interpret},
     },
     transport::{Data, Transport},
 };
@@ -94,6 +94,40 @@ async fn frames(t: &mut dyn Transport) -> Result<Frames, Error> {
     Ok(frames)
 }
 
+/// The LS-5000 returns a short address page between adapters. A USB
+/// transfer can still contain padding up to the full allocation length.
+pub(super) async fn address(t: &mut dyn Transport, model: Option<Model>) -> Result<Address, Error> {
+    if model != Some(Model::Ls5000) {
+        return Ok(Address::try_from(&vpd(t, Address::PAGE_CODE).await?)?);
+    }
+    let bytes = match inquiry(t, Inquiry::vpd(Address::PAGE_CODE)).await {
+        Err(Error::Device(fault)) if matches!(*fault, Fault::Rejected(Refusal::BadCdbField, _)) => {
+            // 05/24 alone doesn't identify the problem. Only translate it
+            // if the scanner independently reports an absent adapter.
+            if let Ok(reply) = t
+                .execute(&TestUnitReady.cdb(), Data::None, PROBE_TIMEOUT)
+                .await
+                && matches!(
+                    interpret(&reply),
+                    Outcome::NeedsOperator(Intervention::AdapterEjected)
+                )
+            {
+                return Err(Error::Media(Intervention::AdapterEjected));
+            }
+            return Err(Error::Device(fault));
+        }
+        result => result?,
+    };
+    // LS5kIFSpec §§2-2-2 and 2-2-2-3, byte 14 is the unit ID.
+    if bytes.get(1) == Some(&Address::PAGE_CODE)
+        && (matches!(bytes.as_slice(), [0x26, _, _, 1, ..])
+            || (bytes.get(14) == Some(&0) && bytes[3] >= 11))
+    {
+        return Err(Error::Media(Intervention::AdapterEjected));
+    }
+    Ok(Address::try_from(&Page::new(Address::PAGE_CODE, bytes)?)?)
+}
+
 /// Ask the scanner what it can do
 ///
 /// Safe to call with a unit attention outstanding: 2-2 note 5 says INQUIRY is
@@ -108,7 +142,7 @@ pub async fn capabilities(t: &mut dyn Transport) -> Result<Capabilities, Error> 
         return Err(Error::NotFound);
     }
 
-    let address = Address::try_from(&vpd(t, Address::PAGE_CODE).await?)?;
+    let address = address(t, identity.model()).await?;
     // The page only exists when `Address` says it does
     let frames = match address
         .coordinate_base
@@ -196,7 +230,7 @@ pub(crate) mod tests {
     }
 
     impl Replay {
-        fn answer(&mut self, cdb: &[u8], data: Data) -> Completion {
+        pub(in crate::session) fn answer(&mut self, cdb: &[u8], data: Data) -> Completion {
             let key = match cdb[1] & 1 {
                 0 => "std".to_owned(),
                 _ => format!("{:02x}", cdb[2]),
@@ -241,6 +275,31 @@ pub(crate) mod tests {
                 Some((code, std::fs::read(dir.join(&name)).ok()?))
             })
             .collect()
+    }
+
+    #[test]
+    fn ls5000_missing_adapter_is_distinct_from_a_rejected_page() {
+        use crate::session::block_on;
+        let mut pages = pages("ls50");
+        pages.get_mut("std").unwrap()[16..32].copy_from_slice(b"LS-5000 ED      ");
+        let mut short = pages.remove("c1").unwrap();
+        short.truncate(15);
+        short[3] = 11;
+        short[14] = 0;
+        let mut padded = short.clone();
+        padded.resize(255, 0);
+        let mut replay = Replay(pages);
+        assert!(
+            matches!(block_on(capabilities(&mut replay)), Err(Error::Device(fault))
+            if matches!(*fault, Fault::Rejected(Refusal::BadCdbField, _)))
+        );
+        for page in [short, padded, vec![0x26, 0xc1, 0, 1, 0]] {
+            replay.0.insert("c1".into(), page);
+            assert!(matches!(
+                block_on(capabilities(&mut replay)),
+                Err(Error::Media(Intervention::AdapterEjected))
+            ));
+        }
     }
 
     /// A Coolscan V capture: byte 5 of its SET WINDOW page is 46h, without

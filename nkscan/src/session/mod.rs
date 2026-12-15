@@ -24,7 +24,9 @@ use crate::{
         curves::Curves,
         data::{CooperativeAction, FrameTable, Op, Operation},
         mode,
-        sense::{Activity, Change, Coop, Fault, Intervention, Outcome, Refusal, interpret},
+        sense::{
+            self, Activity, Change, Coop, Failure, Fault, Intervention, Outcome, Refusal, interpret,
+        },
     },
     transport::{self, Completion, Data, Transport},
 };
@@ -104,7 +106,18 @@ impl Session {
     /// Pins the measurement unit divisor to the unit's maximum resolution, so
     /// every window coordinate is one pixel and agrees with the addresses and
     /// boundaries `Address` reports.
-    pub async fn open(mut transport: Box<dyn Transport>) -> Result<Self, Error> {
+    pub async fn open(transport: Box<dyn Transport>) -> Result<Self, Error> {
+        let mut session = Self::open_unstaged(transport).await?;
+        match session.media_loaded().await? {
+            true => session.stage().await?,
+            false => debug!("nothing is loaded, so the mechanism is left alone"),
+        }
+        Ok(session)
+    }
+
+    /// Connect with the same preparation as [`Self::open`], leaving the held
+    /// windows and lens position alone until the caller runs [`Self::stage`].
+    pub async fn open_unstaged(mut transport: Box<dyn Transport>) -> Result<Self, Error> {
         let caps = probe::capabilities(transport.as_mut()).await?;
         let divisor = caps.address.x_axis.dpi_range.last;
         let mut session = Self {
@@ -147,14 +160,7 @@ impl Session {
         session.reserved = session.reserve().await?;
         session.set_units(divisor).await?;
 
-        // The rest of the preamble drives the mechanism, so it waits until
-        // there is something loaded to drive it against
         session.fetch_curves().await;
-        match session.media_loaded().await? {
-            true => session.stage().await?,
-            false => debug!("nothing is loaded, so the mechanism is left alone"),
-        }
-
         Ok(session)
     }
 
@@ -397,6 +403,23 @@ impl Session {
         &self.caps
     }
 
+    /// Check the LS-5000 adapter without moving the film or changing windows.
+    /// An empty slot reports `Intervention::AdapterEjected`. The caller should
+    /// refresh capabilities before using a different adapter.
+    pub async fn adapter_changed(&mut self) -> Result<bool, Error> {
+        let model = self.caps.identity.model();
+        if model != Some(crate::protocol::model::Model::Ls5000) {
+            return Ok(false);
+        }
+        self.stop_unread().await?;
+        let current = probe::address(self.transport.as_mut(), model).await?;
+        Ok(
+            current.connected_adapter != self.caps.address.connected_adapter
+                || current.holder_id != self.caps.address.holder_id
+                || current.coordinate_base != self.caps.address.coordinate_base,
+        )
+    }
+
     /// Re-read what the scanner says it can do
     ///
     /// Needed after anything that changes the adapter or holder, since several
@@ -413,8 +436,23 @@ impl Session {
 
     /// Simple readiness check
     pub async fn test_unit_ready(&mut self, timeout: Duration) -> Result<(), Error> {
-        self.run(&TestUnitReady.cdb(), Data::None, timeout).await?;
-        Ok(())
+        match self.run(&TestUnitReady.cdb(), Data::None, timeout).await {
+            Ok(_) => Ok(()),
+            Err(Error::Device(fault))
+                if matches!(*fault, Fault::Reported(Failure::Mechanism, _)) =>
+            {
+                // The readiness report is generic. Reading the detailed fault
+                // clears it, so do this before the caller tries another command.
+                match self.diagnose().await {
+                    Ok(Some(sense)) => Err(Error::Device(Box::new(Fault::Reported(
+                        sense::diagnosed(&sense),
+                        Some(sense),
+                    )))),
+                    _ => Err(Error::Device(fault)),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// One mode page, header and block descriptor included
