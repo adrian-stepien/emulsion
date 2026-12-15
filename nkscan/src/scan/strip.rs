@@ -290,6 +290,44 @@ fn disagreement(levels: &mut [f32]) -> f32 {
     median(levels)
 }
 
+/// One sustained run of picture on otherwise flat film. Short runs such as
+/// printed numbers on the leader don't set either edge. Work on the original
+/// polarity so clear and opaque stretches count equally as blank.
+pub(crate) fn isolated_picture(image: &Image, pitch: usize) -> Option<Range<usize>> {
+    if pitch == 0 || image.cols < 2 * pitch {
+        return None;
+    }
+    let (mut at, level) = signals(image);
+    // A clear leader can have a gradual density change across the sensor,
+    // particularly at slide exposure. Ignore that weak variation only near
+    // clear film. A single bright line at the cut end isn't a picture edge.
+    for (v, &brightness) in at.iter_mut().zip(&level) {
+        if brightness > 0.80 && *v < 0.40 {
+            *v = 0.0;
+        }
+    }
+    let mut previous = 0.0;
+    for i in 0..at.len() {
+        let next = at.get(i + 1).copied().unwrap_or(0.0);
+        let current = at[i];
+        at[i] = current.min(f32::max(previous, next));
+        previous = current;
+    }
+    let detail = Detail::new(at, level);
+    let picture = detail.film(pitch);
+    // Require most of a full gate, with plenty of detail inside it. A second
+    // faint picture should leave the normal queue alone.
+    if !(pitch * 4 / 5..=pitch * 11 / 10).contains(&picture.len())
+        || detail.mean(picture.clone()) < 0.5
+    {
+        return None;
+    }
+    let outside = detail.at[..picture.start]
+        .iter()
+        .chain(&detail.at[picture.end..]);
+    (outside.filter(|&&v| v > TOLERANCE).count() < pitch / 3).then_some(picture)
+}
+
 /// Fit the frames of a strip to its thumbnail
 ///
 /// `length` is the frame the caller scans, in columns. It bounds the pitch

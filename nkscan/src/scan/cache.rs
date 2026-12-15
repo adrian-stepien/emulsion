@@ -232,6 +232,8 @@ fn decode(bytes: &[u8], samples: &mut Samples) -> Option<(String, Discovery)> {
             line_pitch,
             column_addresses,
             row_addresses,
+            perforations: None,
+            isolated_frame: None,
             contrast,
             base_density,
         },
@@ -349,6 +351,8 @@ mod tests {
             line_pitch: None,
             column_addresses: Some(vec![0, 42, 84, 126]),
             row_addresses: Some(vec![30, 20, 10]),
+            perforations: None,
+            isolated_frame: None,
             contrast: None,
             base_density: Some([0.25, 0.5, 0.75]),
         }

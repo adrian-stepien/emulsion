@@ -11,11 +11,33 @@ use crate::{
         sense::{Fault, Intervention, Refusal},
         window::Channel,
     },
+    scan::framing::{Discovery, StripWindow, strip_offset_range},
     transport::{Data, Sense, Status},
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StripMove {
+    Nearest,
+    FullWidth,
+    Centred,
+}
+
+fn shift_strip_frame(frame: Rect, offset: i32) -> Rect {
+    Rect {
+        top: frame
+            .top
+            .checked_add_signed(offset)
+            .expect("validated offset"),
+        bottom: frame
+            .bottom
+            .checked_add_signed(offset)
+            .expect("validated offset"),
+        ..frame
+    }
+}
 
 impl Session {
     /// READ one data type, in two passes so the data header can size the second
@@ -219,7 +241,204 @@ impl Session {
         Ok(())
     }
 
-    /// 2-11-9: alternate Type2 indexing for roll feeders
+    /// Move one SA-21 frame along the feed axis. Pass the original table from
+    /// discovery so the offset stays relative to the measured frame position.
+    pub async fn set_strip_frame_offset(
+        &mut self,
+        measured: &data::Boundary,
+        index: usize,
+        offset: i32,
+    ) -> Result<Rect, Error> {
+        let error = |reason| Error::Unsupported {
+            op: "strip offset",
+            reason,
+        };
+        let original = *measured
+            .frames
+            .get(index)
+            .ok_or_else(|| error("that frame is outside the current strip".into()))?;
+        let range = strip_offset_range(&self.caps, original, index)
+            .ok_or_else(|| error("this frame does not support strip offset".into()))?;
+        if !range.contains(&offset) {
+            return Err(error(format!(
+                "offset must be between {} and {}",
+                range.start(),
+                range.end()
+            )));
+        }
+        let mut table = self.frames().unwrap_or(measured).clone();
+        let frame = table
+            .frames
+            .get_mut(index)
+            .ok_or_else(|| error("that frame is outside the current strip".into()))?;
+        let shifted = shift_strip_frame(original, offset);
+        let previous = *frame;
+        if previous != shifted || self.frames().is_none() {
+            *frame = shifted;
+            let generation = self.medium_changes();
+            self.set_boundaries(&table).await?;
+            if generation != self.medium_changes() {
+                self.frames = None;
+                return Err(error("the film changed while applying the offset".into()));
+            }
+            for rect in [previous, shifted] {
+                self.ice_calibrations.forget(rect);
+                self.negative_fits.forget(rect);
+            }
+        }
+        Ok(shifted)
+    }
+
+    /// Adjust an SA-21 frame on the current strip. For perforation-based
+    /// positioning the address offset snaps to a measured strip sample.
+    pub async fn adjust_strip_frame(
+        &mut self,
+        discovery: &Discovery,
+        index: usize,
+        offset: i32,
+    ) -> Result<Rect, Error> {
+        self.position_strip_frame(discovery, index, offset, StripMove::Nearest)
+            .await
+    }
+
+    /// Position an SA-21 frame at a measured strip offset or within the spare
+    /// optical pixels that follow it. The caller must use single-line readout
+    /// to capture at an in-between position, since multi-line readout rounds
+    /// the window origin to its block size.
+    pub async fn adjust_strip_frame_at_pixel(
+        &mut self,
+        discovery: &Discovery,
+        index: usize,
+        offset: i32,
+    ) -> Result<Rect, Error> {
+        self.position_strip_frame(discovery, index, offset, StripMove::FullWidth)
+            .await
+    }
+
+    /// Move the centre by optical pixels using a position from
+    /// [`Discovery::strip_windows`]. At intermediate positions the returned
+    /// rectangle may be narrower. Use it for preview, focus and capture.
+    pub async fn adjust_strip_frame_centred(
+        &mut self,
+        discovery: &Discovery,
+        index: usize,
+        offset: i32,
+    ) -> Result<Rect, Error> {
+        self.position_strip_frame(discovery, index, offset, StripMove::Centred)
+            .await
+    }
+
+    async fn position_strip_frame(
+        &mut self,
+        discovery: &Discovery,
+        index: usize,
+        offset: i32,
+        movement: StripMove,
+    ) -> Result<Rect, Error> {
+        let measured = match &discovery.table {
+            FrameTable::Boundary(measured) => {
+                return self.set_strip_frame_offset(measured, index, offset).await;
+            }
+            FrameTable::BoundaryType2(measured) => measured,
+        };
+
+        let error = |reason| Error::Unsupported {
+            op: "strip offset",
+            reason,
+        };
+        let range = discovery
+            .strip_offset_range(&self.caps, index)
+            .ok_or_else(|| error("this frame does not support strip offset".into()))?;
+        let travel = match movement {
+            StripMove::Nearest => 0..=0,
+            StripMove::FullWidth => 0..=discovery.strip_optical_steps(&self.caps, index),
+            StripMove::Centred => discovery.strip_fine_travel(&self.caps, index),
+        };
+        let margin = -*travel.start();
+        let first = range.start().saturating_sub(margin);
+        let last = range.end().saturating_add(margin);
+        if !(first..=last).contains(&offset) {
+            return Err(error(format!("offset must be between {first} and {last}")));
+        }
+        let original = discovery.frames[index];
+        let current = self
+            .frames_type2()
+            .filter(|table| table.frames.len() == measured.frames.len())
+            .ok_or_else(|| error("find the frames on the current strip first".into()))?;
+
+        let positions = discovery
+            .measured_strip_positions(&self.caps, index, range)
+            .unwrap_or_default();
+        let (anchor_offset, anchor) = if movement != StripMove::Nearest {
+            positions
+                .into_iter()
+                .rev()
+                .find(|&(measured, _)| {
+                    offset
+                        .checked_sub(measured)
+                        .is_some_and(|d| travel.contains(&d))
+                })
+                .ok_or_else(|| error("that pixel is outside the measured scan gate".into()))?
+        } else {
+            positions
+                .into_iter()
+                .min_by_key(|&(measured_offset, _)| {
+                    (
+                        measured_offset.abs_diff(offset),
+                        measured_offset.unsigned_abs(),
+                    )
+                })
+                .ok_or_else(|| {
+                    error("no measured strip position within the adjustment range".into())
+                })?
+        };
+        let actual = if movement == StripMove::Nearest {
+            anchor_offset
+        } else {
+            offset
+        };
+        let shifted = StripWindow::new(anchor_offset, actual, margin)
+            .rect(original)
+            .ok_or_else(|| error("the window is outside the scan area".into()))?;
+        if index.checked_sub(1).is_some_and(|i| {
+            self.type2_strip_frame(i)
+                .map_or(current.frames[i].top, |frame| frame.top)
+                >= anchor.top
+        }) || current
+            .frames
+            .get(index + 1)
+            .is_some_and(|entry| entry.top <= shifted.top)
+        {
+            return Err(error(
+                "the adjustment would cross into an adjacent frame".into(),
+            ));
+        }
+
+        let previous = self.type2_strip_frame(index).unwrap_or(original);
+        let mut windows = self.type2_strip_frames.clone();
+        windows.resize(current.frames.len(), None);
+        windows[index] = (actual != 0).then_some(shifted);
+        if current.frames[index] != anchor {
+            let mut table = current.clone();
+            table.frames[index] = anchor;
+            let generation = self.medium_changes();
+            self.set_boundaries_type2(&table).await?;
+            if generation != self.medium_changes() {
+                self.frames = None;
+                return Err(error("the film changed while applying the offset".into()));
+            }
+        }
+        self.type2_strip_frames = windows;
+        if previous != shifted {
+            for rect in [previous, shifted] {
+                self.ice_calibrations.forget(rect);
+                self.negative_fits.forget(rect);
+            }
+        }
+        Ok(shifted)
+    }
+
+    /// 2-11-9: Type 2 indexing for film positioned by perforation.
     pub async fn set_boundaries_type2(
         &mut self,
         boundary: &data::BoundaryType2,

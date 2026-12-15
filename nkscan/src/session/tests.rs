@@ -1062,6 +1062,513 @@ fn ls5000_focus_check_moves_to_the_point_and_reads_only_the_optical_patch() {
 }
 
 #[test]
+fn sa21_strip_offset_writes_the_frame_table_without_accumulating() {
+    use crate::protocol::data::{Boundary, Rect};
+
+    let first = Rect {
+        left: 0,
+        top: 0,
+        right: 3948,
+        bottom: 5600,
+    };
+    let second = Rect {
+        top: 6100,
+        bottom: 11700,
+        ..first
+    };
+    let measured = Boundary {
+        frames: vec![first, second],
+    };
+    let first_shifted = Rect {
+        top: 80,
+        bottom: 5680,
+        ..first
+    };
+    let second_shifted = Rect {
+        top: 6052,
+        bottom: 11652,
+        ..second
+    };
+    let mut session = ls5000();
+    session.caps.adapter = Some("6Strip".into());
+    session.caps.address.y_axis.address_range = (0..=11800).into();
+    session.caps.features.data_types |= DataTypes::BOUNDARY_WRITE;
+    let mut expected = [
+        [first_shifted, second],
+        [first_shifted, second_shifted],
+        [first_shifted, second],
+    ]
+    .into_iter();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let Data::Out(bytes) = data else {
+            panic!("expected a frame table");
+        };
+        assert_eq!(cdb, [0x2a, 0, 0x88, 0, 0, 3, 0, 0, 36, 0]);
+        assert_eq!(&bytes[..4], &[0, 36, 2, 0]);
+        assert_eq!(
+            Boundary::from_bytes(bytes).unwrap().frames,
+            expected.next().unwrap()
+        );
+        counted.fetch_add(1, Ordering::Relaxed);
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred: bytes.len(),
+        }
+    }));
+    assert!(block_on(session.set_strip_frame_offset(&measured, 0, -1)).is_err());
+    assert!(block_on(session.set_strip_frame_offset(&measured, 1, 101)).is_err());
+    assert_eq!(
+        block_on(session.set_strip_frame_offset(&measured, 0, 80)).unwrap(),
+        first_shifted
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            block_on(session.set_strip_frame_offset(&measured, 1, -48)).unwrap(),
+            second_shifted
+        );
+    }
+    assert_eq!(
+        session.frames().unwrap().holding(second_shifted),
+        Some(second_shifted)
+    );
+    assert_eq!(
+        block_on(session.set_strip_frame_offset(&measured, 1, 0)).unwrap(),
+        second
+    );
+    assert_eq!(session.frames().unwrap().frames, [first_shifted, second]);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn sa21_pairs_stay_inside_the_selected_frame() {
+    use crate::protocol::data::{BoundaryType2, FramePosition, Rect};
+    use crate::scan::window::Recipe;
+
+    let mut session = ls5000();
+    session.caps.adapter = Some("6Strip".into());
+    session.caps.address.lines = 2;
+    session.caps.address.line_gap = 1;
+    session.caps.address.y_axis.boundary = 5959;
+    session.caps.address.y_axis.address_range = (0..=36470).into();
+    session.frames = Some(FrameTable::BoundaryType2(BoundaryType2 {
+        frames: vec![FramePosition {
+            top: 12000,
+            ..Default::default()
+        }],
+    }));
+    let request = |y, length, single| {
+        let rect = Rect {
+            left: 0,
+            right: 1024,
+            top: y,
+            bottom: y + length,
+        };
+        Recipe::new(&session.caps, Some(4000), 1, single, true)
+            .windows(&session.caps, rect)
+            .unwrap()
+    };
+    let windows = request(14049, 1024, false);
+    let paired = session.enclosing_pairs(&windows).unwrap();
+    assert_eq!(paired.len(), 4);
+    for (mut actual, expected) in paired.into_iter().zip(windows) {
+        assert_eq!(actual.origin.1, 14048);
+        assert_eq!(actual.size.1, 1026);
+        actual.origin.1 += 1;
+        actual.size.1 -= 2;
+        assert_eq!(actual, expected);
+    }
+    for windows in [
+        request(14048, 1024, false),
+        request(14049, 1024, true),
+        request(12001, 5958, false),
+        request(11999, 1024, false),
+    ] {
+        assert!(session.enclosing_pairs(&windows).is_none());
+    }
+}
+
+fn measured_strip() -> (Session, crate::scan::framing::Discovery) {
+    use crate::{
+        protocol::{
+            caps::set_window::ColorInterleaving,
+            data::{BoundaryType2, PerfInformation},
+            image::Layout,
+        },
+        scan::{framing::Discovery, pass::Pass},
+    };
+
+    let measured = BoundaryType2::from_bytes(include_bytes!(
+        "../../tests/fixtures/framing/coolscan_v_thumbnail_preview_scan/boundary2.bin"
+    ))
+    .unwrap();
+    let perfs = PerfInformation::from_bytes(include_bytes!(
+        "../../tests/fixtures/framing/coolscan_v_thumbnail_preview_scan/perforation.bin"
+    ))
+    .unwrap();
+    let mut layout = Layout::single_line(1, perfs.perfs.len() as u32, Vec::new());
+    layout.line_pitch = 41;
+    let discovery = Discovery {
+        table: FrameTable::BoundaryType2(measured.clone()),
+        frames: measured
+            .frames
+            .iter()
+            .map(|p| p.rect(0, 3946, 5958))
+            .collect(),
+        thumbnail: Some(Pass {
+            layout,
+            cooperation: Vec::new(),
+            complete: true,
+            blocks: 0,
+            rows: 1,
+            cols: perfs.perfs.len(),
+        }),
+        line_pitch: None,
+        column_addresses: None,
+        row_addresses: None,
+        perforations: Some(perfs),
+        isolated_frame: None,
+        contrast: None,
+        base_density: None,
+    };
+    let mut session = ls5000();
+    session.caps.adapter = Some("6Strip".into());
+    session.caps.address.x_axis.optical_dpi = 4000;
+    session.caps.address.y_axis.optical_dpi = 4000;
+    session.caps.address.y_axis.address_range = (0..=36470).into();
+    session.caps.address.x_axis.address_range = (0..=3946).into();
+    session.caps.address.x_axis.boundary = 3946;
+    session.caps.address.y_axis.boundary = 5959;
+    session.caps.address.line_gap = 1;
+    session.caps.address.lines = 2;
+    session.caps.features.data_types = DataTypes::PERFORATION_READ | DataTypes::BOUNDARY2_WRITE;
+    session.caps.features.execute = crate::protocol::caps::other::ExecuteOps::of(&[Op::AutoFocus]);
+    session.frames = Some(discovery.table.clone());
+    session.caps.set_window.interleaving |= ColorInterleaving::LINE_WITHOUT_DISTANCE;
+    (session, discovery)
+}
+
+#[test]
+fn fine_strip_moves_cross_measured_positions_one_pixel_at_a_time() {
+    use crate::{protocol::data::BoundaryType2, scan::window::Recipe};
+    let (mut session, discovery) = measured_strip();
+    let original = discovery.frames[1];
+    let positions: Vec<_> = discovery.strip_windows(&session.caps, 1).unwrap().collect();
+    assert!(
+        positions
+            .windows(2)
+            .all(|pair| pair[0].offset < pair[1].offset)
+    );
+    let writes = Arc::new(AtomicUsize::new(0));
+    let sent = writes.clone();
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        assert_eq!((cdb[0], cdb[2]), (0x2a, 0x8f));
+        let Data::Out(bytes) = data else {
+            panic!("expected a boundary table")
+        };
+        let table = BoundaryType2::from_bytes(bytes).unwrap();
+        let delta = [-41, 0, 41, 0][sent.fetch_add(1, Ordering::Relaxed)];
+        assert_eq!(
+            table.frames[1].top,
+            original.top.checked_add_signed(delta).unwrap()
+        );
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred: bytes.len(),
+        }
+    }));
+    let recipe = Recipe::new(&session.caps, Some(4000), 1, true, true);
+    for offset in (-41..=0).rev().chain(-40..=41).chain((0..41).rev()) {
+        let i = positions
+            .binary_search_by_key(&offset, |p| p.offset)
+            .unwrap();
+        let window = positions[i];
+        let frame = block_on(session.adjust_strip_frame_centred(&discovery, 1, offset)).unwrap();
+        let anchor = session.frames_type2().unwrap().frames[1].top;
+        assert_eq!(frame, window.rect(original).unwrap());
+        assert_eq!(
+            anchor,
+            original.top.checked_add_signed(window.anchor).unwrap()
+        );
+        assert!(frame.top >= anchor && frame.bottom <= anchor + 5959);
+        assert_eq!(
+            frame.top + frame.bottom,
+            (original.top + original.bottom)
+                .checked_add_signed(2 * offset)
+                .unwrap()
+        );
+        let width = if offset % 41 == 0 { 5958 } else { 5918 };
+        assert!(!block_on(crate::scan::framing::register(&mut session, frame)).unwrap());
+        let planes = recipe.windows(&session.caps, frame).unwrap();
+        assert_eq!(planes.len(), 4);
+        for plane in planes {
+            assert_eq!(plane.origin, (0, frame.top));
+            assert_eq!(plane.size, (3946, width));
+        }
+    }
+    assert_eq!(writes.load(Ordering::Relaxed), 4);
+    assert_eq!(session.frames.as_ref(), Some(&discovery.table));
+    assert!(session.type2_strip_frame(1).is_none());
+}
+
+#[test]
+fn fine_moves_at_the_strip_edges_stay_within_the_last_measured_frame() {
+    use crate::protocol::caps::set_window::ColorInterleaving;
+
+    let (mut session, mut discovery) = measured_strip();
+    let frame = discovery.frames[1];
+    discovery.column_addresses = Some(vec![frame.top, frame.bottom]);
+    let windows = discovery.strip_windows(&session.caps, 1).unwrap();
+    assert_eq!(
+        windows.map(|w| w.offset).collect::<Vec<_>>(),
+        (-20..=20).collect::<Vec<_>>()
+    );
+    for offset in [-21, -20, 20, 21, 0] {
+        let result = block_on(session.adjust_strip_frame_centred(&discovery, 1, offset));
+        if offset.abs() > 20 {
+            assert!(result.is_err());
+        } else {
+            let actual = result.unwrap();
+            assert!(actual.top >= frame.top && actual.bottom <= frame.bottom);
+        }
+    }
+    session
+        .caps
+        .set_window
+        .interleaving
+        .remove(ColorInterleaving::LINE_WITHOUT_DISTANCE);
+    assert_eq!(
+        discovery.strip_windows(&session.caps, 1).unwrap().count(),
+        1
+    );
+    assert!(block_on(session.adjust_strip_frame_centred(&discovery, 1, 1)).is_err());
+}
+
+#[test]
+fn perforation_strip_nudge_keeps_optical_window_coordinates_at_4000_dpi() {
+    use crate::{
+        protocol::{
+            caps::{film::FilmFormat, set_window::ColorInterleaving},
+            data::{BoundaryType2, FramePosition, Operation, Rect},
+            window::{HEADER, Window},
+        },
+        scan::{focus::Focus, meter::Metering, profile::Film, window::Recipe},
+    };
+    let (mut session, discovery) = measured_strip();
+    let measured = session.frames_type2().unwrap().clone();
+
+    let original = discovery.frames[1];
+    let positions = discovery.strip_offsets(session.capabilities(), 1).unwrap();
+    let center = positions.binary_search(&0).unwrap();
+    assert_eq!(positions[center - 1..=center + 1], [-41, 0, 41]);
+    let earlier = FramePosition {
+        top: original.top - 41,
+        perf_number: 8,
+        perf_decimal: 1,
+        pulse_number: 10,
+    };
+    let mut changed = measured.clone();
+    changed.frames[1] = earlier;
+    let later = FramePosition {
+        top: original.top + 41,
+        pulse_number: 22,
+        ..earlier
+    };
+    let mut forward_table = measured.clone();
+    forward_table.frames[1] = later;
+    let mut writes = [changed, measured.clone(), forward_table, measured.clone()].into_iter();
+    let top = original.top;
+    let bottom = original.bottom;
+    assert_eq!(discovery.strip_optical_steps(session.capabilities(), 1), 1);
+    let tables = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::clone(&tables);
+    let payloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent_windows = Arc::clone(&payloads);
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (cdb[0], data) {
+            (0x2a, Data::Out(bytes)) => {
+                assert_eq!(cdb, [0x2a, 0, 0x8f, 0, 0, 3, 0, 0, 52, 0]);
+                assert_eq!(
+                    BoundaryType2::from_bytes(bytes).unwrap(),
+                    writes.next().unwrap()
+                );
+                sent.fetch_add(1, Ordering::Relaxed);
+                bytes.len()
+            }
+            (0x24, Data::Out(bytes)) => {
+                let window = Window::try_from(&bytes[HEADER..]).unwrap();
+                assert_eq!(
+                    window.color_interleaving,
+                    ColorInterleaving::LINE_WITHOUT_DISTANCE
+                );
+                assert_eq!(window.size, (3946, bottom - top));
+                assert_eq!(window.resolution, (4000, 4000));
+                sent_windows.lock().unwrap().push(bytes.to_vec());
+                bytes.len()
+            }
+            (0xe0, Data::Out(bytes)) => {
+                assert_eq!(cdb[2], 0xa0);
+                let focus = Operation::from_bytes(bytes).unwrap();
+                assert_eq!((focus.first, focus.second), (150, top + 109));
+                bytes.len()
+            }
+            (0 | 0xc1, Data::None) => 0,
+            _ => panic!("unexpected command {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+    let set_capture_windows = |session: &mut Session, frame: Rect| {
+        assert!(!block_on(crate::scan::framing::register(session, frame)).unwrap());
+        let windows = Recipe::new(&session.caps, None, 1, true, true)
+            .windows(&session.caps, frame)
+            .unwrap();
+        assert_eq!(windows.len(), 4);
+        for window in &windows {
+            block_on(session.set_window(window)).unwrap();
+        }
+    };
+    set_capture_windows(&mut session, original);
+    assert!(block_on(session.adjust_strip_frame(&discovery, 0, -1)).is_err());
+    assert!(block_on(session.adjust_strip_frame(&discovery, 5, 63)).is_err());
+    let forward = block_on(session.adjust_strip_frame(&discovery, 1, 1)).unwrap();
+    assert_eq!((forward.top, forward.bottom), (top, bottom));
+    assert_eq!(session.frames_type2(), Some(&measured));
+    assert!(!block_on(crate::scan::framing::register(&mut session, forward)).unwrap());
+    assert_eq!(tables.load(Ordering::Relaxed), 0);
+
+    assert!(block_on(session.adjust_strip_frame_at_pixel(&discovery, 1, -1)).is_err());
+    assert!(block_on(session.adjust_strip_frame_at_pixel(&discovery, 1, 2)).is_err());
+    let pixel = block_on(session.adjust_strip_frame_at_pixel(&discovery, 1, 1)).unwrap();
+    assert_eq!((pixel.top, pixel.bottom), (top + 1, bottom + 1));
+    assert_eq!(session.frames_type2(), Some(&measured));
+    assert_eq!(session.type2_strip_frame(1), Some(pixel));
+    set_capture_windows(&mut session, pixel);
+    assert_eq!(
+        block_on(session.adjust_strip_frame_at_pixel(&discovery, 1, 0)).unwrap(),
+        original
+    );
+    assert!(session.type2_strip_frame(1).is_none());
+    assert_eq!(tables.load(Ordering::Relaxed), 0);
+
+    assert_eq!(
+        block_on(session.adjust_strip_frame(&discovery, 1, -1)).unwrap(),
+        original
+    );
+    assert_eq!(tables.load(Ordering::Relaxed), 0);
+    let shifted = block_on(session.adjust_strip_frame(&discovery, 1, -41)).unwrap();
+    assert_eq!((shifted.top, shifted.bottom), (top - 41, bottom - 41));
+    assert_eq!(session.frames_type2().unwrap().frames[1], earlier);
+    let patch = Rect {
+        left: 100,
+        right: 200,
+        top: shifted.top + 100,
+        bottom: shifted.top + 200,
+    };
+    assert!(!block_on(crate::scan::framing::register(&mut session, patch)).unwrap());
+    let mut metering = Metering::new(Film::Negative);
+    metering.format = Some(FilmFormat::F135);
+    assert_eq!(
+        crate::scan::ls5000::containing_frame(&session, patch, &metering),
+        Some(shifted)
+    );
+    block_on(session.focus_frame(
+        patch,
+        Focus::Auto {
+            at: (0.5, 0.5),
+            color: None,
+        },
+    ))
+    .unwrap();
+
+    set_capture_windows(&mut session, shifted);
+
+    assert_eq!(
+        block_on(session.adjust_strip_frame(&discovery, 1, 0)).unwrap(),
+        original
+    );
+    assert_eq!(session.frames_type2(), Some(&measured));
+    assert!(session.type2_strip_frame(1).is_none());
+    set_capture_windows(&mut session, original);
+    let shifted = block_on(session.adjust_strip_frame(&discovery, 1, 41)).unwrap();
+    assert_eq!((shifted.top, shifted.bottom), (top + 41, bottom + 41));
+    assert_eq!(session.frames_type2().unwrap().frames[1], later);
+    set_capture_windows(&mut session, shifted);
+    assert_eq!(
+        block_on(session.adjust_strip_frame(&discovery, 1, 0)).unwrap(),
+        original
+    );
+    assert_eq!(tables.load(Ordering::Relaxed), 4);
+    assert_eq!(session.frames_type2(), Some(&measured));
+    set_capture_windows(&mut session, original);
+
+    let payloads = payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 6 * 4);
+    for (payloads, expected_top) in
+        payloads
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip([top, top + 1, top - 41, top, top + 41, top])
+    {
+        for payload in payloads {
+            let window = Window::try_from(&payload[HEADER..]).unwrap();
+            assert_eq!(window.origin, (0, expected_top));
+        }
+    }
+    assert_eq!(payloads[..4], payloads[12..16]);
+    assert_eq!(payloads[..4], payloads[20..24]);
+
+    // Replay the whole-strip measurements and request a correction beyond
+    // the old 144-pixel limit on an interior frame.
+    let mut discovery = discovery;
+    let perfs = discovery.perforations.as_ref().unwrap();
+    let kept = crate::scan::boundary::perforation::resample(perfs, 4000, 41);
+    discovery.column_addresses = Some(crate::scan::boundary::perforation::addresses(
+        perfs, 4000, &kept,
+    ));
+    let range = discovery
+        .strip_offset_range(session.capabilities(), 1)
+        .unwrap();
+    let candidates = discovery
+        .measured_strip_positions(session.capabilities(), 1, range)
+        .unwrap();
+    let (offset, anchor) = candidates
+        .into_iter()
+        .find(|(offset, _)| *offset > 144)
+        .unwrap();
+    let mut expected = measured.clone();
+    expected.frames[1] = anchor;
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        assert_eq!(cdb, [0x2a, 0, 0x8f, 0, 0, 3, 0, 0, 52, 0]);
+        let Data::Out(bytes) = data else {
+            panic!("expected a boundary table");
+        };
+        assert_eq!(BoundaryType2::from_bytes(bytes).unwrap(), expected);
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred: bytes.len(),
+        }
+    }));
+    let shifted = block_on(session.adjust_strip_frame_at_pixel(&discovery, 1, offset)).unwrap();
+    assert_eq!(shifted.top, top.checked_add_signed(offset).unwrap());
+    assert_eq!(shifted.bottom - shifted.top, bottom - top);
+    let end_limit = discovery
+        .strip_offset_range(session.capabilities(), 5)
+        .unwrap();
+    assert!(
+        block_on(session.adjust_strip_frame_at_pixel(&discovery, 5, end_limit.end() + 1)).is_err()
+    );
+}
+
+#[test]
 fn disables_the_unload_timer_without_changing_its_delay() {
     use crate::protocol::{caps::other::ExecuteOps, data::Operation};
 

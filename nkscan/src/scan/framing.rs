@@ -4,7 +4,7 @@
 
 use super::{
     boundary,
-    pass::{Pass, Progress},
+    pass::{PartialPass, Pass, Progress},
     profile::Film,
     thumbnail,
 };
@@ -16,16 +16,29 @@ use crate::{
             address::{AddressingKind, CoordinateBase},
             film::FilmFormat,
             other::DataTypes,
+            set_window::ColorInterleaving,
         },
-        data::{Boundary, FrameTable, Op, Rect},
+        data::{Boundary, BoundaryType2, FramePosition, FrameTable, Op, PerfInformation, Rect},
         decode::{Image, Samples},
+        model::Model,
         sense::Intervention,
         window::Channel,
     },
     session::Session,
 };
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use tracing::*;
+
+/// LS-5000 with SA-21 at 4000 dpi, in optical pixels along the film.
+/// The gate leaves one pixel of travel beyond a full paired scan.
+pub const SA21_GATE_LENGTH: u32 = 5959;
+/// Width in optical pixels after rounding the gate down to complete pairs.
+pub const SA21_FRAME_LENGTH: u32 = SA21_GATE_LENGTH - 1;
+const SA21_THUMBNAIL_PITCH: u32 = 41;
+/// Optical pixels reserved at each end of a centred fine-position window.
+pub const SA21_FINE_INSET: u32 = SA21_THUMBNAIL_PITCH / 2;
+/// Saved width at 4000 dpi when fine positioning reserves travel at both ends.
+pub const SA21_FINE_LENGTH: u32 = SA21_FRAME_LENGTH - 2 * SA21_FINE_INSET;
 
 /// How a scan comes to know where each frame sits
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +123,40 @@ pub(crate) fn reachable(caps: &Capabilities, extent: u32) -> Result<(), Error> {
         }),
         false => Ok(()),
     }
+}
+
+/// The manual SA-21 feed offset in optical pixels, measured from the detected
+/// frame. Nikon allows 0 to +144 on frame one and −144 to +144 on later frames.
+/// Narrow that range where the full frame would move past the scanner's axis.
+pub fn strip_offset_range(
+    caps: &Capabilities,
+    measured: Rect,
+    index: usize,
+) -> Option<RangeInclusive<i32>> {
+    if caps.identity.model() != Some(Model::Ls5000)
+        || !matches!(caps.adapter.as_deref(), Some("Strip" | "6Strip"))
+        || !caps.features.data_types.contains(DataTypes::BOUNDARY_WRITE)
+    {
+        return None;
+    }
+    let range = caps.address.y_axis.address_range;
+    strip_offset_limits(measured, index, range.start, range.last)
+}
+
+fn strip_offset_limits(
+    measured: Rect,
+    index: usize,
+    start: u32,
+    end: u32,
+) -> Option<RangeInclusive<i32>> {
+    let before = measured.top.checked_sub(start)?;
+    let after = end.checked_sub(measured.bottom)?;
+    let min = if index == 0 {
+        0
+    } else {
+        -(before.min(144) as i32)
+    };
+    Some(min..=after.min(144) as i32)
 }
 
 /// The frame table a masked holder publishes, 2-11-6
@@ -265,7 +312,21 @@ pub async fn register(session: &mut Session, frame: Rect) -> Result<bool, Error>
             }
         },
     };
-    if table.frames.is_empty() || table.frames.iter().any(|f| f.top == frame.top) {
+    let slot = table
+        .frames
+        .iter()
+        .rposition(|entry| entry.top <= frame.top);
+    if table.frames.is_empty()
+        || table.frames.iter().any(|entry| entry.top == frame.top)
+        || slot
+            .and_then(|index| session.type2_strip_frame(index))
+            .is_some_and(|full| {
+                full.left <= frame.left
+                    && frame.right <= full.right
+                    && full.top <= frame.top
+                    && frame.bottom <= full.bottom
+            })
+    {
         return Ok(false);
     }
 
@@ -301,11 +362,245 @@ pub struct Discovery {
     /// The X address of each [`thumbnail`](Self::thumbnail) row. The addresses decrease.
     /// `None` without a thumbnail
     pub row_addresses: Option<Vec<u32>>,
+    /// The position records from the whole-strip pass, before resampling.
+    pub perforations: Option<PerfInformation>,
+    /// Zero-based index of a single clear picture on an otherwise blank strip.
+    /// A hint from the current pass only. All measured slots remain available.
+    pub isolated_frame: Option<usize>,
     /// The [`contrast`](crate::scan::strip::Strip::contrast) of a `strip::find` fit that found frames
     pub contrast: Option<f32>,
     /// The film base density off the thumbnail, for [`crate::scan::meter::Metering::base_density`].
     /// `None` without a thumbnail, and on a unit with holders
     pub base_density: Option<[f64; 3]>,
+}
+
+/// A frame centre relative to discovery and the measured film position used
+/// to scan it. All distances are in optical pixels along the feed axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripWindow {
+    pub offset: i32,
+    pub anchor: i32,
+    /// Space reserved at each end of the original window for fine movement.
+    pub inset: i32,
+}
+
+impl StripWindow {
+    pub(crate) fn new(anchor: i32, offset: i32, margin: i32) -> Self {
+        Self {
+            offset,
+            anchor,
+            inset: if offset == anchor { 0 } else { margin },
+        }
+    }
+
+    /// Apply this position to the original frame from discovery.
+    pub fn rect(self, frame: Rect) -> Option<Rect> {
+        let top = frame
+            .top
+            .checked_add_signed(self.offset.checked_add(self.inset)?)?;
+        let bottom = frame
+            .bottom
+            .checked_add_signed(self.offset.checked_sub(self.inset)?)?;
+        (top < bottom).then_some(Rect {
+            top,
+            bottom,
+            ..frame
+        })
+    }
+}
+
+impl Discovery {
+    /// Resolve a fixed gate without initiating any scanner operations.
+    pub fn from_address(caps: &Capabilities) -> Result<Self, Error> {
+        let boundary = frames(caps)?;
+        let found = boundary.frames.clone();
+        Ok(Discovery {
+            table: FrameTable::Boundary(boundary),
+            frames: found,
+            thumbnail: None,
+            line_pitch: None,
+            column_addresses: None,
+            row_addresses: None,
+            perforations: None,
+            isolated_frame: None,
+            contrast: None,
+            base_density: None,
+        })
+    }
+
+    /// Register the measured positions on the scanner after the caller has accepted them.
+    pub async fn install(&self, session: &mut Session) -> Result<(), Error> {
+        match (Framing::choose(session.capabilities()), &self.table) {
+            (Framing::Thumbnail, FrameTable::Boundary(table)) if !table.frames.is_empty() => {
+                session.set_boundaries(table).await
+            }
+            (Framing::Perforation, FrameTable::BoundaryType2(table))
+                if !table.frames.is_empty() =>
+            {
+                session.set_boundaries_type2(table).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Nominal optical pixels between selectable positions on this strip.
+    pub fn strip_offset_step(&self, _caps: &Capabilities) -> i32 {
+        match &self.table {
+            FrameTable::Boundary(_) => 1,
+            FrameTable::BoundaryType2(_) => self.strip_sample_pitch().unwrap_or(1) as i32,
+        }
+    }
+
+    /// Width of a measured strip sample in scanner address units.
+    pub fn strip_sample_pitch(&self) -> Option<u32> {
+        match self.table {
+            FrameTable::BoundaryType2(_) => Some(self.thumbnail.as_ref()?.layout.line_pitch.max(1)),
+            FrameTable::Boundary(_) => None,
+        }
+    }
+
+    /// Fine adjustment in optical pixels from a frame's detected position.
+    pub fn strip_offset_range(
+        &self,
+        caps: &Capabilities,
+        index: usize,
+    ) -> Option<RangeInclusive<i32>> {
+        let frame = *self.frames.get(index)?;
+        match &self.table {
+            FrameTable::Boundary(_) => strip_offset_range(caps, frame, index),
+            FrameTable::BoundaryType2(_) => {
+                if caps.identity.model() != Some(Model::Ls5000)
+                    || !matches!(caps.adapter.as_deref(), Some("Strip" | "6Strip"))
+                    || !caps
+                        .features
+                        .data_types
+                        .contains(DataTypes::BOUNDARY2_WRITE)
+                {
+                    return None;
+                }
+                let y = &caps.address.y_axis;
+                self.perforations.as_ref()?;
+                self.strip_sample_pitch()?;
+                let Some([first, .., last]) = self.column_addresses.as_deref() else {
+                    return strip_offset_limits(
+                        frame,
+                        index,
+                        y.address_range.start,
+                        y.address_range.last,
+                    );
+                };
+                let start = y.address_range.start;
+                let end = y.address_range.last;
+                frame.top.checked_sub(start)?;
+                end.checked_sub(frame.bottom)?;
+                // Keep an existing edge-clipped frame usable. From there, allow
+                // moves toward the measured film without exposing more of the edge.
+                let before = frame.top.saturating_sub(start.max(*first));
+                let after = end.min(*last).saturating_sub(frame.bottom);
+                Some(-i32::try_from(before).ok()?..=i32::try_from(after).ok()?)
+            }
+        }
+    }
+
+    /// The available scan positions, in optical pixels from the detected frame.
+    pub fn strip_offsets(&self, caps: &Capabilities, index: usize) -> Option<Vec<i32>> {
+        let range = self.strip_offset_range(caps, index)?;
+        if matches!(self.table, FrameTable::Boundary(_)) {
+            return Some(range.collect());
+        }
+        Some(
+            self.measured_strip_positions(caps, index, range)?
+                .into_iter()
+                .map(|(offset, _)| offset)
+                .collect(),
+        )
+    }
+
+    /// Positions for centred fine adjustment. A measured position always
+    /// retains the full window. Only offer smaller windows on the LS-5000
+    /// strip geometry for which we know the pitch and available travel.
+    pub fn strip_windows(
+        &self,
+        caps: &Capabilities,
+        index: usize,
+    ) -> Option<impl Iterator<Item = StripWindow> + use<>> {
+        let anchors = self.strip_offsets(caps, index)?;
+        let range = self.strip_offset_range(caps, index)?;
+        let travel = self.strip_fine_travel(caps, index);
+        Some((0..anchors.len()).flat_map(move |i| {
+            let anchor = anchors[i];
+            let margin = -*travel.start();
+            let mut last = anchor + travel.end();
+            // The inset window stays entirely inside its measured frame,
+            // including at the very first and last usable strip positions.
+            if margin == 0 {
+                last = last.min(*range.end());
+            }
+            if let Some(next) = anchors.get(i + 1) {
+                last = last.min(next - 1);
+            }
+            (anchor - margin..=last).map(move |offset| StripWindow::new(anchor, offset, margin))
+        }))
+    }
+
+    pub(crate) fn strip_fine_travel(
+        &self,
+        caps: &Capabilities,
+        index: usize,
+    ) -> RangeInclusive<i32> {
+        let spare = self.strip_optical_steps(caps, index);
+        if self.strip_sample_pitch() == Some(SA21_THUMBNAIL_PITCH)
+            && caps.address.y_axis.optical_dpi == 4000
+            && caps.address.y_axis.boundary == SA21_GATE_LENGTH
+            && spare == 1
+        {
+            // 41 consecutive centres per measured position, from -20 to +20.
+            // Never invent a feeder position for a missing thumbnail sample.
+            let half_pitch = SA21_FINE_INSET as i32;
+            -half_pitch..=half_pitch
+        } else {
+            0..=spare
+        }
+    }
+
+    /// Additional optical-pixel positions available after a measured strip
+    /// position. The window must stay in the same gate and keep its full width.
+    pub fn strip_optical_steps(&self, caps: &Capabilities, index: usize) -> i32 {
+        let Some(frame) = self.frames.get(index) else {
+            return 0;
+        };
+        if !matches!(self.table, FrameTable::BoundaryType2(_))
+            || self.strip_offset_range(caps, index).is_none()
+            || !caps
+                .set_window
+                .interleaving
+                .contains(ColorInterleaving::LINE_WITHOUT_DISTANCE)
+        {
+            return 0;
+        }
+        // The optical window moves inside the gate with the perforation
+        // record held fixed.
+        caps.address
+            .y_axis
+            .boundary
+            .saturating_sub(frame.bottom - frame.top) as i32
+    }
+
+    pub(crate) fn measured_strip_positions(
+        &self,
+        caps: &Capabilities,
+        index: usize,
+        range: RangeInclusive<i32>,
+    ) -> Option<Vec<(i32, FramePosition)>> {
+        let FrameTable::BoundaryType2(table) = &self.table else {
+            return None;
+        };
+        let original = *table.frames.get(index)?;
+        let pitch = self.strip_sample_pitch()?;
+        let perfs = self.perforations.as_ref()?;
+        let kept = boundary::perforation::resample(perfs, caps.address.y_axis.optical_dpi, pitch);
+        boundary::perforation::frame_positions(perfs, &kept, pitch, original, range)
+    }
 }
 
 /// The thumbnail's film base density at the unit's start-up exposures
@@ -359,6 +654,32 @@ pub async fn discover_with(
     samples: &mut Samples,
     on: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Discovery, Error> {
+    let discovery = measure_with(session, format, film, samples, on).await?;
+    discovery.install(session).await?;
+    Ok(discovery)
+}
+
+/// Measure the current strip and its thumbnail without replacing its frame table.
+/// Call [`Discovery::install`] to use the new positions for scanning.
+pub async fn measure_with(
+    session: &mut Session,
+    format: Option<FilmFormat>,
+    film: Film,
+    samples: &mut Samples,
+    mut on: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Discovery, Error> {
+    measure_streaming(session, format, film, samples, |progress, _| on(progress)).await
+}
+
+/// Measure a strip while exposing the incoming thumbnail. The live image
+/// precedes geometric correction. Use the final discovery for frame bounds.
+pub async fn measure_streaming(
+    session: &mut Session,
+    format: Option<FilmFormat>,
+    film: Film,
+    samples: &mut Samples,
+    on: impl FnMut(Progress, PartialPass<'_>) -> ControlFlow<()>,
+) -> Result<Discovery, Error> {
     // Only the two mechanisms below need it, but both need it before they move
     let need_format = |session: &Session| FilmFormat::resolve(format, session.capabilities());
 
@@ -376,7 +697,7 @@ pub async fn discover_with(
             info!(frames = found.len(), "published frames");
             let (thumbnail, line_pitch, column_addresses, row_addresses, base_density) =
                 if mechanism.takes_thumbnail(session.capabilities()) {
-                    let pass = session.scan_thumbnail_with(samples, film, on).await?;
+                    let pass = session.scan_thumbnail_streaming(samples, film, on).await?;
                     let base_density = base_density(session, &pass.image(samples)?, film).await;
                     let caps = session.capabilities();
                     let pitch = thumbnail::LinePitch::of(&pass);
@@ -399,13 +720,15 @@ pub async fn discover_with(
                 line_pitch,
                 column_addresses,
                 row_addresses,
+                perforations: None,
+                isolated_frame: None,
                 contrast: None,
                 base_density,
             })
         }
         Framing::Thumbnail => {
             let format = need_format(session)?;
-            let pass = session.scan_thumbnail_with(samples, film, on).await?;
+            let pass = session.scan_thumbnail_streaming(samples, film, on).await?;
             debug!(
                 rows = pass.rows,
                 cols = pass.cols,
@@ -415,12 +738,6 @@ pub async fn discover_with(
             let base_density = base_density(session, &pass.image(samples)?, film).await;
             let (measured, pitch, contrast) =
                 thumbnail::frames(session.capabilities(), &pass, samples, format, film)?;
-            // Nothing measured is nothing to tell the unit, and it refuses an
-            // empty record. The caller gets the pass either way, which is the
-            // only evidence of why the strip measured empty
-            if !measured.frames.is_empty() {
-                session.set_boundaries(&measured).await?;
-            }
             let found = measured.frames.clone();
             info!(frames = found.len(), "detected frames");
             Ok(Discovery {
@@ -428,33 +745,22 @@ pub async fn discover_with(
                 frames: found,
                 column_addresses: Some(pitch.column_addresses(session.capabilities(), pass.cols)),
                 row_addresses: Some(thumbnail::row_addresses(session.capabilities(), &pass)),
+                perforations: None,
                 thumbnail: Some(pass),
                 line_pitch: Some(pitch),
+                isolated_frame: None,
                 contrast,
                 base_density,
             })
         }
-        Framing::Address => {
-            let boundary = frames(session.capabilities())?;
-            let found = boundary.frames.clone();
-            Ok(Discovery {
-                table: FrameTable::Boundary(boundary),
-                frames: found,
-                thumbnail: None,
-                line_pitch: None,
-                column_addresses: None,
-                row_addresses: None,
-                contrast: None,
-                base_density: None,
-            })
-        }
+        Framing::Address => Discovery::from_address(session.capabilities()),
         Framing::Perforation => {
             let format = need_format(session)?;
             // Discard whatever a previous strip left behind
             let _ = session.read_perforations().await?;
             let _ = session.read_boundaries_type2().await;
 
-            let mut pass = session.scan_thumbnail_with(samples, film, on).await?;
+            let mut pass = session.scan_thumbnail_streaming(samples, film, on).await?;
             debug!(
                 rows = pass.rows,
                 cols = pass.cols,
@@ -483,7 +789,7 @@ pub async fn discover_with(
             )
             .unwrap_or_default();
             let kept = boundary::perforation::resample(&perfs, optical, line_pitch);
-            let measured = boundary::perforation::table(
+            let mut measured = boundary::perforation::table(
                 &perfs,
                 optical,
                 &kept,
@@ -494,11 +800,26 @@ pub async fn discover_with(
                 pass.keep_columns(samples, &kept);
                 boundary::perforation::addresses(&perfs, optical, &kept)
             });
-            if !measured.frames.is_empty() {
-                session.set_boundaries_type2(&measured).await?;
-            }
-
             let caps = session.capabilities();
+            let mut isolated_frame = None;
+            if pass.complete
+                && caps.identity.model() == Some(Model::Ls5000)
+                && matches!(caps.adapter.as_deref(), Some("Strip" | "6Strip"))
+                && let Some(columns) = &column_addresses
+            {
+                retain_covered_strip_frames(&mut measured, columns, length);
+                if format == FilmFormat::F135 && optical == 4000 && (2..=6).contains(&held) {
+                    isolated_frame = boundary::perforation::recover_strip(
+                        &mut measured,
+                        &pass.image(samples)?,
+                        columns,
+                        &perfs,
+                        &kept,
+                        held,
+                        length,
+                    );
+                }
+            }
             let (x_start, x_boundary) = (
                 caps.address.x_axis.address_range.start,
                 caps.address.x_axis.boundary,
@@ -513,10 +834,12 @@ pub async fn discover_with(
                 table: FrameTable::BoundaryType2(measured),
                 frames: found,
                 row_addresses: Some(thumbnail::row_addresses(caps, &pass)),
+                perforations: pass.complete.then_some(perfs),
                 thumbnail: Some(pass),
                 // The resampled columns are not evenly spaced
                 line_pitch: None,
                 column_addresses,
+                isolated_frame,
                 contrast: None,
                 base_density,
             })
@@ -524,10 +847,43 @@ pub async fn discover_with(
     }
 }
 
+fn retain_covered_strip_frames(table: &mut BoundaryType2, columns: &[u32], frame_length: u32) {
+    let [first, .., last] = columns else {
+        return;
+    };
+    table.frames.retain(|frame| {
+        // The boundary search can add a nominal frame past the end of a sparse
+        // strip. Keep a margin for normal thumbnails that clip a frame edge.
+        let start = frame.top.max(*first);
+        let end = frame.top.saturating_add(frame_length).min(*last);
+        end.saturating_sub(start) >= frame_length.div_ceil(2)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scan::window::tests::caps;
+
+    #[test]
+    fn a_sliver_past_the_last_photo_is_not_a_frame() {
+        let positions = [350, 6286, 15330, 21784, 30436, 36246];
+        let mut table = BoundaryType2 {
+            frames: positions
+                .into_iter()
+                .map(|top| FramePosition::new(top, &Default::default()))
+                .collect(),
+        };
+        retain_covered_strip_frames(&mut table, &[434, 36330], 5958);
+        assert_eq!(
+            table
+                .frames
+                .iter()
+                .map(|frame| frame.top)
+                .collect::<Vec<_>>(),
+            &positions[..5]
+        );
+    }
 
     /// Published frames take a thumbnail as a preview where Nikon Scan takes one
     #[test]

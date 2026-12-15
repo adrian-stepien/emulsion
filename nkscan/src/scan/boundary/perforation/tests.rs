@@ -142,6 +142,56 @@ fn a_nudge_moves_one_frame_onto_its_new_record() {
         .collect();
     assert_eq!(moved.len(), 1);
     assert!(moved[0].1.top > moved[0].0.top);
+
+    let original = before.frames[2];
+    let positions = frame_positions(&perfs, &kept, 41, original, -144..=144).unwrap();
+    let after_table = after.frames[2];
+    let (_, position) = positions.iter().find(|(offset, _)| *offset == 82).unwrap();
+    assert_eq!(position.top, original.top + 82);
+    assert_eq!(
+        *position,
+        FramePosition {
+            top: position.top,
+            ..after_table
+        }
+    );
+}
+
+#[test]
+fn nudges_follow_strip_order_even_when_nominal_addresses_go_backwards() {
+    use crate::protocol::data::PerforationInformation;
+
+    let perfs = PerfInformation {
+        perfs: [(1, 20), (1, 26), (2, 2), (2, 2), (2, 8)]
+            .into_iter()
+            .map(|(perf_decimal, pulse_number)| PerforationInformation {
+                perf_decimal,
+                pulse_number,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let spec = Spec::for_dpi(4000);
+    let original = FramePosition::new(spec.address(&perfs.perfs[1]), &perfs.perfs[1]);
+    assert!(spec.address(&perfs.perfs[2]) < original.top);
+
+    let positions = frame_positions(&perfs, &[0, 1, 2, 3, 4], 41, original, -144..=144).unwrap();
+    assert_eq!(
+        positions
+            .iter()
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>(),
+        [-41, 0, 41, 123]
+    );
+    assert_eq!(positions[1].1, original);
+    assert_eq!(
+        positions[2].1,
+        FramePosition::new(original.top + 41, &perfs.perfs[2])
+    );
+    assert_eq!(
+        positions[3].1,
+        FramePosition::new(original.top + 123, &perfs.perfs[4])
+    );
 }
 
 /// A frame's first column is the one Nikon shows first, two lines before its record line
@@ -164,4 +214,90 @@ fn a_frame_starts_at_the_column_nikon_shows_first() {
             assert_eq!(first, (start.max(1) - 1).saturating_sub(2), "{name}");
         }
     }
+}
+
+#[test]
+fn sparse_strip_uses_the_photo_and_keeps_full_measured_gates() {
+    use crate::protocol::data::PerforationInformation;
+    const LENGTH: u32 = 5958;
+    const COLS: usize = 772;
+    let perfs = PerfInformation {
+        perfs: (0..COLS)
+            .map(|x| PerforationInformation {
+                perf_number: (x / 18) as u16,
+                pulse_number: (x % 18 * 6) as u8,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let kept: Vec<_> = (0..COLS).collect();
+    let columns = addresses(&perfs, 4000, &kept);
+    let positions = [0, 0, 30, 148, 174];
+    let mut plane = vec![0u16; COLS * 96];
+    for y in 0..96 {
+        let row = &mut plane[y * COLS..][..COLS];
+        row[..300].fill(60000);
+        // Short printed label, then blank leader, then the only photograph.
+        row[9..37].fill(if y % 2 == 0 { 0 } else { 60000 });
+        row[630..767].fill(if y % 2 == 0 { 10000 } else { 50000 });
+    }
+    let detect = |plane: &[u16], starts: &[usize]| {
+        let image = Image {
+            colors: vec![plane; 3],
+            ir: &[],
+            rows: 96,
+            cols: COLS,
+            stride: COLS,
+            bits: 16,
+        };
+        let mut t = table(&perfs, 4000, &kept, lines(starts));
+        let isolated = recover_strip(&mut t, &image, &columns, &perfs, &kept, 5, LENGTH);
+        (isolated, t)
+    };
+    let (chosen, recovered) = detect(&plane, &positions);
+    assert_eq!(chosen, Some(4));
+    assert_eq!(recovered.frames.len(), 5);
+    assert!(
+        recovered
+            .frames
+            .windows(2)
+            .all(|p| p[0].top + LENGTH <= p[1].top)
+    );
+    let last = recovered.frames[4];
+    assert!(last.top <= columns[630] && last.top + LENGTH >= columns[766]);
+    assert!(last.top + LENGTH <= columns[COLS - 1]);
+    for &p in &recovered.frames {
+        let steps = frame_positions(&perfs, &kept, 41, p, -41..=41).unwrap();
+        assert_eq!(steps[1], (0, p));
+    }
+    // A repeated search can also put the last window partway into the photo.
+    assert_eq!(
+        detect(&plane, &[0, 177, 296, 437, 668]),
+        (chosen, recovered)
+    );
+
+    // With slide exposure the leader is no longer saturated. A weak
+    // gradient on it and a bright cut edge must not change the selection.
+    for (y, row) in plane.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+        row[145..296].fill(50000 + y as u16 * 160);
+        row[770] = if y % 2 == 0 { 0 } else { 65000 };
+    }
+    assert_eq!(detect(&plane, &[1, 144, 359, 497, 630]).0, Some(4));
+    for row in plane.as_chunks_mut::<COLS>().0 {
+        row.copy_within(630..767, 345);
+    }
+    let regular = [35, 179, 323, 467, 611];
+    assert_eq!(
+        detect(&plane, &regular),
+        (None, table(&perfs, 4000, &kept, lines(&regular)))
+    );
+    plane.fill(0);
+    let (chosen, blank) = detect(&plane, &positions);
+    assert_eq!(chosen, None);
+    assert!(
+        blank
+            .frames
+            .windows(2)
+            .all(|p| p[0].top + LENGTH <= p[1].top)
+    );
 }

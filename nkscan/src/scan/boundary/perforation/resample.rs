@@ -6,7 +6,7 @@ use crate::protocol::data::PerforationInformation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Spec {
     /// Addresses from one perforation to the next
-    pitch: u32,
+    pub(super) pitch: u32,
     /// Addresses per perforation decimal; the fifth decimal is the remainder
     phase: u32,
     /// Addresses per encoder pulse
