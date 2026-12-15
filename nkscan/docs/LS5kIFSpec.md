@@ -119,7 +119,7 @@ Table 1-1-2-1 Phase codes
     the status reception is enabled from the initiator, the status
     transmission is started.
 
-![](media/image1.wmf)
+[Data IN/OUT diagram, section 1-1-2-2 (DOCX)](LS5kIFSpec.docx)
 
 **1-1-2-3. Status IN phase**
 
@@ -137,7 +137,7 @@ Table 1-1-2-1 Phase codes
 
 4)  The status for the command that is received in 1) is transmitted.
 
-![](media/image2.wmf)
+[Status IN diagram, section 1-1-2-3 (DOCX)](LS5kIFSpec.docx)
 
 **  
 1-1-2-4. Abort processing of the operation activation command**

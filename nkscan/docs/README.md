@@ -1,5 +1,10 @@
-## Nikon-official Wire Protocols
+# Nikon scanner protocols
 
-Contained here are the original Nikon wire protocol documents for the LS-9000 and LS-50000 (thanks @kosma!).
+Nikon’s interface specifications describe the commands and replies for each scanner.
 
-I've used pandoc to convert them to markdown so they could by read here.
+| Scanner | Markdown | Original document |
+| --- | --- | --- |
+| LS-5000 ED | [LS-5000](LS5kIFSpec.md) | [DOCX](LS5kIFSpec.docx) |
+| LS-9000 ED | [LS-9000](LS9kIFSpec.md) | [DOCX](LS9kIFSpec.docx) |
+
+Thanks to @kosma for supplying the original documents.

@@ -1,23 +1,17 @@
 use divan::counter::ItemsCount;
 use nkscan::{
     dust::{self, Options, Prescan},
-    protocol::decode::Samples,
     scan::profile::Film,
 };
 use std::sync::LazyLock;
-use tiff::decoder::{Decoder, DecodingResult, Limits};
 
 fn main() {
     divan::main();
 }
 
-/// The real frame's shape: 6x9 at 4000 DPI
+// 6×9 cm and 35 mm scans at 4000 dpi.
 const ROWS: usize = 8964;
 const COLS: usize = 8820;
-
-/// 35mm full-frame at 4000 DPI: 36x24mm. No captured frame table for this
-/// format is in the corpus (only 6x9), so this is the geometric size,
-/// `mm / 25.4 * dpi`, not a measured one
 const ROWS_35: usize = 3780;
 const COLS_35: usize = 5669;
 
@@ -43,42 +37,6 @@ fn to_density(bencher: divan::Bencher, n: usize) {
         .with_inputs(|| plane(n))
         .bench_values(|samples| dust::to_density(&samples));
 }
-
-fn read_u16(path: &str) -> Option<Vec<u16>> {
-    let file = std::fs::File::open(path)
-        .inspect_err(|e| eprintln!("{path}: {e}"))
-        .ok()?;
-    let mut decoder = Decoder::new(std::io::BufReader::new(file))
-        .inspect_err(|e| eprintln!("{path}: {e}"))
-        .ok()?
-        .with_limits(Limits::unlimited());
-    match decoder.read_image() {
-        Ok(DecodingResult::U16(v)) => Some(v),
-        Ok(other) => {
-            eprintln!("{path}: not 16-bit samples ({other:?})");
-            None
-        }
-        Err(e) => {
-            eprintln!("{path}: {e}");
-            None
-        }
-    }
-}
-
-/// The TIFF itself is still chunky RGB; `Samples` wants planes apart
-fn deinterleave3(chunky: &[u16]) -> Vec<Vec<u16>> {
-    let pixels = chunky.as_chunks::<3>().0;
-    (0..3)
-        .map(|c| pixels.iter().map(|p| p[c]).collect())
-        .collect()
-}
-
-static SCAN: LazyLock<Option<Samples>> = LazyLock::new(|| {
-    Some(Samples {
-        colors: deinterleave3(&read_u16("scan_1.tiff")?),
-        ir: read_u16("scan_1_IR.tiff"),
-    })
-});
 
 /// The real AE prescan shape for medium format: 666x333 DPI, 1494 sensor
 /// pixels by 1098 stage positions, IR present. Same fixture as
@@ -129,60 +87,6 @@ fn decimate(src: &[u16], step: usize, full_rows: usize, full_cols: usize) -> Vec
     out
 }
 
-/// A prescan decimated off the real scan. The synthetic PRESCAN fixture makes
-/// color and IR identical, which gives every crosstalk slope exactly 1.0 --
-/// always outside the +-0.2 filter, so c falls back to 0 and the fit never
-/// runs. Feeding clean() the full-res frame as its own prescan works too, but
-/// then calibrate() costs ~125ms of a number that is supposed to be about
-/// everything else
-struct Prescan6 {
-    colors: Vec<Vec<u16>>,
-    ir: Vec<u16>,
-}
-
-static SMALL_PRESCAN: LazyLock<Option<Prescan6>> = LazyLock::new(|| {
-    let samples = SCAN.as_ref()?;
-    Some(Prescan6 {
-        colors: samples
-            .colors
-            .iter()
-            .map(|p| decimate(p, 6, ROWS, COLS))
-            .collect(),
-        ir: decimate(samples.ir.as_ref()?, 6, ROWS, COLS),
-    })
-});
-
-#[divan::bench]
-fn clean(bencher: divan::Bencher) {
-    let (Some(samples), Some(pre)) = (SCAN.as_ref(), SMALL_PRESCAN.as_ref()) else {
-        eprintln!("no scan_1.tiff/scan_1_IR.tiff at the repo root, skipping");
-        return;
-    };
-    let counted = samples.colors.iter().map(Vec::len).sum::<usize>()
-        + samples.ir.as_ref().map_or_default(Vec::len);
-    bencher
-        .counter(ItemsCount::new(counted))
-        .with_inputs(|| {
-            // clean() mutates in place, so with_inputs (untimed) gets a fresh
-            // clone each sample -- the clone itself isn't what's being
-            // measured, clean()'s own work on it is
-            let [r, g, b]: [Vec<u16>; 3] =
-                samples.colors.clone().try_into().expect("3 color planes");
-            let ir = samples.ir.clone().unwrap_or_default();
-            let prescan = Prescan {
-                red: &pre.colors[0],
-                ir: &pre.ir,
-                rows: ROWS / 6,
-                cols: COLS / 6,
-            };
-            (r, g, b, ir, prescan)
-        })
-        .bench_values(|(mut r, mut g, mut b, ir, prescan)| {
-            let cal = dust::calibrate(&prescan, Film::Positive).expect("clear film in the prescan");
-            dust::clean([&mut r, &mut g, &mut b], &ir, &cal, ROWS, COLS, &options())
-        });
-}
-
 /// splitmix64, so the synthetic 35mm frame gets index-seeded noise without
 /// pulling in a `rand` dependency just for a bench fixture
 fn splitmix(mut x: u64) -> u64 {
@@ -193,13 +97,7 @@ fn splitmix(mut x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A synthetic IR plane shaped like real clear film: mostly a tight band
-/// near-white (`reconstruct_core`'s cost is data-dependent, so `clean_35mm`
-/// needs the mask density right, not just the pixel count), with ~0.4% of
-/// pixels dropped into dust range. That injection rate is tuned, not
-/// physical -- `decide()` flags a wider neighborhood than the seed pixels
-/// alone, and 0.4% lands the *flagged* fraction at ~1.2%, matching what
-/// `clean`'s real scan_1.tiff fixture flags (see its `mask_dump.tiff` note)
+/// Mark 0.4% of pixels as dust. ICE also examines their neighbours.
 fn synth_ir(n: usize) -> Vec<u16> {
     (0..n)
         .map(|i| {
@@ -222,58 +120,47 @@ fn synth_color(n: usize, salt: u64) -> Vec<u16> {
         .collect()
 }
 
-/// Fully synthetic color+IR planes at the 35mm shape. There's no
-/// scan_1.tiff-equivalent capture for this format in the corpus, so unlike
-/// `clean` this bench can't lean on a real fixture at all
-static SYNTH_35: LazyLock<Planes> = LazyLock::new(|| {
-    let n = ROWS_35 * COLS_35;
+fn frame(rows: usize, cols: usize) -> Planes {
+    let n = rows * cols;
     Planes {
-        colors: vec![
-            synth_color(n, 0xB1),
-            synth_color(n, 0xB2),
-            synth_color(n, 0xB3),
-        ],
+        colors: (0xB1..=0xB3).map(|salt| synth_color(n, salt)).collect(),
         ir: synth_ir(n),
     }
-});
+}
 
-/// `SYNTH_35`'s prescan, decimated the same way `SMALL_PRESCAN` is off a real
-/// scan
-static SYNTH_35_PRESCAN: LazyLock<Planes> = LazyLock::new(|| Planes {
-    colors: vec![decimate(&SYNTH_35.colors[0], 6, ROWS_35, COLS_35)],
-    ir: decimate(&SYNTH_35.ir, 6, ROWS_35, COLS_35),
-});
-
-/// End-to-end `clean()` throughput on a synthetic 35mm frame at 4000 DPI --
-/// the shape a full-frame strip scan actually produces, which nothing else
-/// in this file exercises
-#[divan::bench]
-fn clean_35mm(bencher: divan::Bencher) {
-    let counted = SYNTH_35.colors.iter().map(Vec::len).sum::<usize>() + SYNTH_35.ir.len();
+fn clean_frame(bencher: divan::Bencher, rows: usize, cols: usize) {
+    let scan = frame(rows, cols);
+    let red = decimate(&scan.colors[0], 6, rows, cols);
+    let ir = decimate(&scan.ir, 6, rows, cols);
+    let prescan = Prescan {
+        red: &red,
+        ir: &ir,
+        rows: rows / 6,
+        cols: cols / 6,
+    };
     bencher
-        .counter(ItemsCount::new(counted))
-        .with_inputs(|| {
-            let [r, g, b]: [Vec<u16>; 3] =
-                SYNTH_35.colors.clone().try_into().expect("3 color planes");
-            let ir = SYNTH_35.ir.clone();
-            let prescan = Prescan {
-                red: &SYNTH_35_PRESCAN.colors[0],
-                ir: &SYNTH_35_PRESCAN.ir,
-                rows: ROWS_35 / 6,
-                cols: COLS_35 / 6,
-            };
-            (r, g, b, ir, prescan)
-        })
-        .bench_values(|(mut r, mut g, mut b, ir, prescan)| {
-            let cal = dust::calibrate(&prescan, Film::Positive)
-                .expect("clear film in the synthetic prescan");
+        .counter(ItemsCount::new(rows * cols * 4))
+        .with_inputs(|| scan.colors.clone())
+        .bench_values(|colors| {
+            let [mut r, mut g, mut b]: [Vec<u16>; 3] = colors.try_into().unwrap();
+            let cal = dust::calibrate(&prescan, Film::Positive).expect("clear film in prescan");
             dust::clean(
                 [&mut r, &mut g, &mut b],
-                &ir,
+                &scan.ir,
                 &cal,
-                ROWS_35,
-                COLS_35,
+                rows,
+                cols,
                 &options(),
             )
         });
+}
+
+#[divan::bench]
+fn clean(bencher: divan::Bencher) {
+    clean_frame(bencher, ROWS, COLS);
+}
+
+#[divan::bench]
+fn clean_35mm(bencher: divan::Bencher) {
+    clean_frame(bencher, ROWS_35, COLS_35);
 }

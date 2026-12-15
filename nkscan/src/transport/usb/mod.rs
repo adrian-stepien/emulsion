@@ -231,7 +231,7 @@ impl UsbTransport {
         let ep_in = interface.endpoint::<Bulk, In>(0x82)?;
         // 512 for USB 2.0, 64 for USB 1.1
         let in_max_packet = ep_in.max_packet_size();
-        // Protect against zero packet sizes (this would be weird)
+        // Reject a zero packet size before rounding the transfer length.
         if in_max_packet == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

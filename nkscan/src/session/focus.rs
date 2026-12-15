@@ -52,8 +52,7 @@ impl Session {
         };
         offers(self, operation)?;
 
-        // A unit that sets this expects the initiator to do the focusing, which is a different job to asking the unit to do it
-        // I think all of our scanners have hardware AF
+        // Host-assisted focus requires a separate driver-side search.
         let coop = self.capabilities().features.cooperation;
         if coop.contains(HostCooperation::AUTOFOCUS) {
             return Err(Error::Unsupported {

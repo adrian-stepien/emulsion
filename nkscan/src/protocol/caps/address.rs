@@ -38,9 +38,7 @@ pub struct Address {
     pub x_axis: Axis,
     /// Details of the Y-axis. Bytes 40-61
     pub y_axis: Axis,
-    /// "Another world" addresses (?? wtf nikon)
-    /// We think this is travel along a strip beyond what one window covers.
-    /// None here will mean this adapter has no such region. Bytes 62-69
+    /// Optional Y range outside the scan window, bytes 62–69.
     pub y_outside: Option<RangeInclusive<u32>>,
     /// Valid resolutions for the thumbnail scanning. Bytes 70-73
     pub thumbnail_resolution: RangeInclusive<u16>,
@@ -224,7 +222,7 @@ impl TryFrom<&Page> for Address {
         let (base, len) = page.flags(head + 11)?; // byte 16
         let rest = head + 11 + len; // byte 17
         let addressing_kind = AddressingKind::from_bits_truncate(page.u8(rest)?);
-        let connected_adapter = page.opt_u8(rest)?; // TODO: find a better way to store this
+        let connected_adapter = page.opt_u8(rest)?;
 
         // Both axes are the same 22 byte block, X then Y
         let axis = |at: usize| -> Result<Axis, Error> {

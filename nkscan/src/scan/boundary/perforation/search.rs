@@ -1,4 +1,4 @@
-//! `CBoundarySearch`, Nikon Scan's 35mm frame search (LS5000.md3)
+//! Find 35 mm frames from the gaps in a resampled thumbnail.
 //!
 //! Positions are signed, because Nikon's arithmetic goes before column 0.
 
@@ -8,21 +8,21 @@ use crate::scan::boundary::core::{
 };
 use std::ops::RangeInclusive;
 
-/// The maximum number of frames (`Initialize`, `1008d2c0`)
+/// The maximum number of frames
 const MAX_FRAMES: usize = 40;
-/// The minimum distance between boundaries and the shortest frame (`DetectBoundary`, `1008da10`)
-const SUPPRESS: i64 = 0x84;
-/// The frame pitch in resampled lines (`GetFrameByAccImage`, `1008dd30`)
-const PITCH: i64 = 0x8f;
-/// Columns `MakeBinaryImage` (`1008d430`) thresholds together
-const BLOCK: usize = 0x8f;
+/// The minimum distance between boundaries and the shortest frame
+const SUPPRESS: i64 = 132;
+/// The frame pitch in resampled lines
+const PITCH: i64 = 143;
+/// Columns that share a local threshold
+const BLOCK: usize = 143;
 
-/// `TellMeTheMaxWidth` (`1008ce70`): the widest a frame starting at `s` may be
+/// The widest a frame starting at `s` may be
 fn max_width(s: i64) -> i64 {
     match s {
-        ..0x1ad => 0x8a,
-        0x2cb.. => 0xbb,
-        _ => 0x91,
+        ..429 => 138,
+        715.. => 187,
+        _ => 145,
     }
 }
 
@@ -36,30 +36,28 @@ fn near(t: i64, s: i64, tol: i64) -> bool {
     s - tol < t && t < s + tol
 }
 
-/// `Execute` (`1008e0a0`): each frame's first and last column; `None` if `Initialize` refuses
+/// Each frame's first and last column; `None` if `Initialize` refuses
 pub(crate) fn search(mut img: Gray, n: usize, negative: bool) -> Option<Vec<(i64, i64)>> {
     if n > MAX_FRAMES {
         return None;
     }
-    // CutImageEnd (1008c750): remove trailing zero columns if 132 or more stay
+    // Remove trailing zero columns if 132 or more stay
     let w = (0..img.w)
         .rposition(|x| img.column(x).any(|p| p != 0))
         .unwrap_or(0)
         + 1;
-    if w >= 0x84 {
+    if w >= SUPPRESS as usize {
         img.crop_columns(0..w);
     }
-    // CutImageEdge(7) (1008c6a0)
     img.crop_rows(7)?;
 
-    // AccumulateMain (1008dc70): at most seven full-height columns for each frame
+    // At most seven full-height columns for each frame
     let colsum = lower_percentile(&img, (n * 7) as i64);
     let local: Vec<i64> = (0..img.w)
         .step_by(BLOCK)
         .flat_map(|x0| local_block(&img, x0..=(x0 + BLOCK).min(img.w) - 1, negative))
         .collect();
 
-    // GetFrameByAccImage (1008dd30)
     let (acc, forced) = gap_profile(colsum, img.h, 5);
     let search = Search {
         img: &img,
@@ -92,12 +90,12 @@ const GEOMETRY: Geometry<fn(i64) -> i64> = Geometry {
     min: SUPPRESS,
     gap: 7,
     period: PITCH,
-    length: 0x88,
+    length: 136,
     window: 10,
     max_width,
 };
 
-/// `Histgram2Binary` (`1008c850`): dark counts of `cols` at a threshold from their histogram
+/// Dark counts of `cols` at a threshold from their histogram
 fn local_block(
     img: &Gray,
     cols: RangeInclusive<usize>,
@@ -120,8 +118,8 @@ fn local_block(
         .rev()
         .find(|&i| hist[i] != 0)
         .map_or(low + 1, |i| i as i64);
-    let low = if high - low < 0x10 {
-        (low - 0xf).max(0)
+    let low = if high - low < 16 {
+        (low - 15).max(0)
     } else {
         low
     };
@@ -150,11 +148,11 @@ impl Search<'_> {
         self.img.h as i64
     }
 
-    /// `GetPeekWidth` (`1008d110`): whether the peak at `pos` is narrow, as a gap is
+    /// Whether the peak at `pos` is narrow, as a gap is
     fn peak_is_gap(&self, acc: &[i64], pos: i64) -> bool {
         let w = self.w();
         let thr = acc[pos as usize] - 5;
-        if thr < self.h() - 0x14 || pos == 0 {
+        if thr < self.h() - 20 || pos == 0 {
             return false;
         }
         let high = |&i: &i64| acc[i as usize] >= thr;
@@ -168,15 +166,15 @@ impl Search<'_> {
             l if l < 1 => -1,
             l => l,
         };
-        let lit = |i: i64| 0xe < read(acc, i) && 0xe < read(acc, i + 1);
+        let lit = |i: i64| 14 < read(acc, i) && 14 < read(acc, i + 1);
         if r <= w - 2 {
-            return !lit(r) && (l < 0 || !(0xe < read(acc, l) && 0xe < read(acc, l - 1)));
+            return !lit(r) && (l < 0 || !(14 < read(acc, l) && 14 < read(acc, l - 1)));
         }
         // At the end, Nikon reads the heap header before `acc`
         !lit(-1)
     }
 
-    /// `CheckStartAddress` (`1008cce0`): the first column of the frame, right of `pos`
+    /// The first column of the frame, right of `pos`
     fn check_start(&self, mut pos: i64, profile: &[i64]) -> i64 {
         let v = read(profile, pos);
         let mut c = 0;
@@ -202,7 +200,7 @@ impl Search<'_> {
             if a == 0 {
                 return pos;
             }
-            if below(v, a) > 0x13 {
+            if below(v, a) > 19 {
                 // A sharp drop: find five empty columns
                 if 10 - c < 2 {
                     return pos;
@@ -237,7 +235,7 @@ impl Search<'_> {
         pos
     }
 
-    /// `GetCheckFreameAddress` (`1008cfc0`): the highest column near `pos`, between boundaries
+    /// The highest column near `pos`, between boundaries
     fn check_frame(&self, pos: i64, profile: &[i64], found: &[i64]) -> i64 {
         let mut r = match pos % PITCH {
             r if r < 10 || PITCH - r < 10 => 10,
@@ -270,7 +268,7 @@ impl Search<'_> {
         best
     }
 
-    /// `CreateDefaultAccumlateTable` (`1008cea0`): boundaries from the local profile only
+    /// Boundaries from the local profile only
     fn default_table(&self, local: &[i64]) -> Vec<i64> {
         let mut tmp = local.to_vec();
         let mut found = Vec::new();
@@ -289,7 +287,7 @@ impl Search<'_> {
         }
     }
 
-    /// `DetectBoundary` (`1008da10`): the boundaries, and the reliable boundaries
+    /// The boundaries, and the reliable boundaries
     fn detect(&self, mut acc: Vec<i64>, local: &[i64]) -> (Vec<i64>, Vec<i64>) {
         let mut found = Vec::new();
         // A boundary found moves the suppression to where its frame starts
@@ -325,12 +323,12 @@ impl Search<'_> {
         (found, reliable)
     }
 
-    /// `GetFrameByAccImage`: keep an unreliable boundary only a whole number of pitches from another
+    /// Keep an unreliable boundary only a whole number of pitches from another
     fn filter_by_pitch(&self, starts: Vec<i64>, reliable: &[i64]) -> Vec<i64> {
         let pitched = |i: usize, j: usize| {
             let (si, sj) = (starts[i], starts[j]);
             let k = (sj - si) / PITCH;
-            let tol = if k != 0 { (k * 9).min(0x14) } else { 10 };
+            let tol = if k != 0 { (k * 9).min(20) } else { 10 };
             let next = if i < j { k + 1 } else { k - 1 };
             (k != 0 && near(k * PITCH + si, sj, tol)) || near(next * PITCH + si, sj, tol)
         };

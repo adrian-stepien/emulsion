@@ -1,4 +1,4 @@
-//! Frames on a strip that the unit counts by perforation (LS5000.md3)
+//! Locate frames on strips using the perforations counted by the scanner.
 //!
 //! [`resample`] the thumbnail against the 8Eh records, find the [`frames`], and make the 8Fh [`table`].
 
@@ -18,13 +18,13 @@ use resample::Spec;
 use std::ops::RangeInclusive;
 use tracing::*;
 
-/// Resampled lines in one frame (`OffsetAnalyze`, `1008b9f0`)
+/// Resampled lines in one frame
 const FRAME_LINES: usize = 144;
 
-/// The maximum nudge in lines (`CSAThumbCtrl::BaseLineOffset`, Mac `10049ae0`)
-const MAX_NUDGE: i64 = 0x90;
+/// The maximum nudge in lines
+const MAX_NUDGE: i64 = 144;
 
-/// `RemakeThumbnail` (`1008a110`): the pass lines that Nikon keeps, as indices into `perfs`
+/// The pass lines that Nikon keeps, as indices into `perfs`
 pub fn resample(perfs: &PerfInformation, optical_dpi: u16, line_pitch: u32) -> Vec<usize> {
     resample::resample(&perfs.perfs, &Spec::for_dpi(optical_dpi), line_pitch)
 }
@@ -46,7 +46,7 @@ pub fn frames(
     if valid == 0 {
         return None;
     }
-    // OffsetAnalyze (1008b9f0): the resampled lines, then lines up to two frames past the last
+    // The resampled lines, then lines up to two frames past the last
     let lines = ((frames + 2) * FRAME_LINES).min(image.stride);
     // Nikon turns the image only if it has more lines than pixels
     if lines < image.rows {
@@ -65,7 +65,7 @@ pub fn frames(
     )
 }
 
-/// `ThumbnailReadCheck` (`10083180`): the 8Fh table for frames at `lines` of the resampled `kept`
+/// The 8Fh table for frames at `lines` of the resampled `kept`
 pub fn table(
     perfs: &PerfInformation,
     optical_dpi: u16,
@@ -85,7 +85,7 @@ pub fn table(
     BoundaryType2 { frames }
 }
 
-/// Lines Nikon shows before a frame's record line (`CSAThumbCtrl::ReadData`, `100814f0`)
+/// Lines Nikon shows before a frame's record line
 const SHOWN_BEFORE: usize = 2;
 
 /// The feed address of each line of the [`resample`]d thumbnail. The addresses never decrease
@@ -116,7 +116,7 @@ pub fn record_at(perfs: &PerfInformation, optical_dpi: u16, top: u32) -> Option<
     Some(FramePosition::new(top, r))
 }
 
-/// `CSAThumbCtrl::BaseLineOffset` (Mac `10049ae0`): the nudge range of a frame at line `start`
+/// The nudge range of a frame at line `start`
 pub fn nudge_range(valid: usize, start: usize) -> RangeInclusive<i64> {
     let (start, valid) = (start as i64, valid as i64);
     let max = if ((valid - start) as u32) <= MAX_NUDGE as u32 {

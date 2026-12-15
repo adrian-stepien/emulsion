@@ -8,17 +8,11 @@ result
 # LibreOffice lock files, from opening the specs
 .~lock.*#
 
-# The scratch dump protocol::decode's round-trip test reads when it is there
-scan.raw
-
-# Scratch dumps and logs a debugging run leaves behind
-ours.log
+# Local scanner output
+*.raw
 *.log
-thumb.raw
-thumb.ppm
-thumb.pgm
 *.ppm
 *.pgm
 
-# Reverse-engineering notes, kept local
+# Local protocol notes
 docs/nikon-scan-thumbnail-re.md

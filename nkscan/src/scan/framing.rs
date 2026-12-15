@@ -310,10 +310,8 @@ pub struct Discovery {
 
 /// The thumbnail's film base density at the unit's start-up exposures
 ///
-/// `None` on a unit with holders. LS9000.md3 has no base density sampler: its
-/// metering (`1003e040`) reads the value from the color capabilities 102h to
-/// 104h and uses the default when it is out of range. LS8000.md3 has a sampler
-/// (`100844b0`), but we use the newer module on the LS-8000 too.
+/// The LS-8000 and LS-9000 use the density reported by the scanner
+/// (color capabilities 102h to 104h) instead of sampling the thumbnail.
 async fn base_density(session: &mut Session, image: &Image<'_>, film: Film) -> Option<[f64; 3]> {
     if session.capabilities().address.holder_id.is_some() {
         return None;

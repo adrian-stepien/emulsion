@@ -1,8 +1,8 @@
-//! `RemakeThumbnail` (LS5000.md3 `1008a110`): drop thumbnail lines until each perforation has 19
+//! Resample a strip to 19 thumbnail lines per perforation.
 
 use crate::protocol::data::PerforationInformation;
 
-/// Nikon's address grid for perforation records (`RemakeThumbnail`, `1008a110`)
+/// Nikon's address grid for perforation records
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Spec {
     /// Addresses from one perforation to the next
@@ -35,7 +35,7 @@ impl Spec {
         (0.5 + f64::from(self.pitch) / f64::from(line_pitch.max(1))) as i64
     }
 
-    /// `PerfoToRect` (`10089ab0`): the address of a record
+    /// The address of a record
     pub fn address(&self, r: &PerforationInformation) -> u32 {
         let decimal = u32::from(r.perf_decimal);
         let length = if decimal < 4 {
@@ -49,7 +49,7 @@ impl Spec {
     }
 }
 
-/// `SearchNextPerfo` (`10089bb0`): the first line after `s` on a later perforation
+/// The first line after `s` on a later perforation
 fn next_perforation(records: &[PerforationInformation], s: usize) -> usize {
     let n = records.len();
     let Some(v) = records.get(s).map(|r| r.perf_number) else {
@@ -60,7 +60,7 @@ fn next_perforation(records: &[PerforationInformation], s: usize) -> usize {
         .unwrap_or(n.max(s + 1))
 }
 
-/// `SearchNextPhase` (`10089bf0`): the first line after `s` on a different decimal
+/// The first line after `s` on a different decimal
 fn next_phase(records: &[PerforationInformation], s: usize) -> usize {
     let n = records.len();
     let Some(d) = records.get(s).map(|r| r.perf_decimal) else {
@@ -86,7 +86,7 @@ fn thin(out: &mut Vec<usize>, n: usize, s: usize, e: usize, drop: i64) {
     }
 }
 
-/// `RemakeThumbnail` (`1008a110`): the pass line of each kept line, up to a count-switching flag
+/// The pass line of each kept line, up to a count-switching flag
 pub(crate) fn resample(
     records: &[PerforationInformation],
     spec: &Spec,

@@ -1,46 +1,22 @@
-# nkscan
+# nkscan in Emulsion
 
-[![Crates.io Version](https://img.shields.io/crates/v/nkscan)](https://crates.io/crates/nkscan)
-[![docs.rs](https://img.shields.io/docsrs/nkscan)](https://docs.rs/nkscan)
-[![PyPI Version](https://img.shields.io/pypi/v/nkscan)](https://pypi.org/project/nkscan/)
+Emulsion builds its scanner driver from this folder. It’s based on [nkscan 0.21.1](https://github.com/activexray/nkscan/tree/v0.21.1) by Kira Shila and contributors.
 
-A cross-platform and performant driver for Nikon (Coolscan) film scanners.
+## Build the command-line tool
 
-## Installation
+To include Emulsion’s changes, install the CLI from `nkscan/` in this checkout.
 
-There is no installer, just grab a binary for your system from the [releases](https://github.com/activexray/nkscan/releases/latest).
-
-The MacOS binaries are not signed, so Gatekeeper will trigger and will prevent it from running.
-Clear that with `xattr -d com.apple.quarantine nkscan-aarch64-apple-darwin`, or build from source instead.
-
-### Building from Source
-
-If you have a rust toolchain installed, you can install straight from crates.io via
-
-```bash
-cargo install nkscan --features cli --locked
+```sh
+cargo install --path . --locked --features cli --bin nkscan
 ```
 
-which will put `nkscan` on your path.
-
-Otherwise, clone the repo and `cargo build --release --features cli`.
-
-If you have nix installed, you can build with `nix build`.
-We have the package defined in the flake, so you can add this to your personal config, if you wish.
-
-### Python
-
-To use the library from Python, install it with `pip install nkscan`.
-Refer to [PYTHON.md](PYTHON.md) for the API and examples.
+For the Python bindings, see [Build nkscan for Python](PYTHON.md).
 
 The CLI writes untagged scanner RGB. For `--film mono`, it saves the green channel as a greyscale TIFF.
 
 ## Example
 
-Say I'm batch scanning 6x6 color negatives on my Coolscan 9000 (the only Nikon scanner attached to my computer).
-I usually do 2x multisampling at the full native resolution with an IR pass.
-Additionally, I'll "lock" the exposure from the first frame so every frame is exposed the same off the scanner so I can perform roll analysis when I invert.
-To do this and scan my whole roll (with the program prompting between strips), I'd run
+Scan 6×6 negatives on a Coolscan 9000 with two samples per line and infrared. Lock exposure across the roll and follow the prompts to change strips.
 
 ``` bash
 nkscan scan --lock-ae --samples 2 --ir --format 66
@@ -133,13 +109,10 @@ Options:
 
 ## Support
 
-Our goal is to support all the scanners supported by Nikon Scan, which are enumerated here by testing status.
-This library doesn't have anything scanner or adapter-specific so *theoretically* it should work across devices.
+The tables show which combinations the [upstream nkscan project](https://github.com/activexray/nkscan/tree/v0.21.1) tested with the driver. Desktop support may differ.
 
-If you test with a ⚠️-marked scanner/adapter combo and it works, please send a PR indicating support!
-
-- ✅ Supported, and run against real hardware
-- ⚠️ Untested but theoretically should work
+- ✅ Tested with hardware
+- ⚠️ Untested
 
 ### Medium Format Scanners
 
@@ -157,19 +130,9 @@ If you test with a ⚠️-marked scanner/adapter combo and it works, please send
 | Coolscan V (LS-50 ED)               |   ✅   |  ✅      |    ✅     |  ✅    |   ✅       |
 | Coolscan IV (LS-40 ED)              |   ✅   |  ⚠️      |    ✅     |  ⚠️    |   ⚠️       |
 
-If you want to use a Firewire scanner on an old Mac that still has OS support for FireWire, let me know and I can scope it out.
-It is technically possible, but getting Rust to compile a binary for older MacOS is not something I have experience in.
-You could also just like, install Linux on it :)
-
 ### USB Scanner Drivers
 
-We use [nusb](https://github.com/kevinmehall/nusb), which is a pure-Rust alternative to libusb, but it carries the same invariants.
-On Windows, this means you need to associate your device with a WinUSB driver.
-The most popular way to do this is with [Zadig](https://zadig.akeo.ie/).
-
-On Linux, make sure you have the appropriate udev rules set up. Nusb has some [help](https://docs.rs/nusb/latest/nusb/#linux) on this.
-
-MacOS *should* just work.
+The driver uses [nusb](https://github.com/kevinmehall/nusb). See its instructions for [WinUSB on Windows](https://docs.rs/nusb/latest/nusb/#windows) and [udev rules on Linux](https://docs.rs/nusb/latest/nusb/#linux).
 
 ### Browser
 
@@ -180,33 +143,14 @@ FireWire scanners do not work in a browser.
 
 ### FireWire Drivers
 
-Things *should* just work on Linux (assuming you've got the [SG](https://www.kernel.org/doc/html/latest/scsi/scsi-generic.html) module loaded) and Windows.
-MacOS dropped support for FireWire in Tahoe, but the open source [ASFireWire](https://github.com/mrmidi/ASFireWire) project brings it back on Apple Silicon as a third-party dext.
-nkscan is tested and verified to work well with ASFireWire.
-If you have an older mac with FireWire on it, you could just install Linux and have an OS that respects your freedom.
+Linux uses [SCSI Generic](https://www.kernel.org/doc/html/latest/scsi/scsi-generic.html). For Apple Silicon Macs, see [ASFireWire](https://github.com/mrmidi/ASFireWire).
 
-## Design Notes
+## Driver structure
 
-This library is written from the ground up following the official Nikon spec of the wire protocol for the LS-5000 and LS-9000 ED scanners (located in docs/).
-Comparing the two, we find an identical protocol.
-Some types are absent in one but not the other, some lists capabilities the other doesn't have, but all of the bits and bytes are in the same position across all the data.
-This implies we don't need any model or holder specifics, we can just read what the scanner advertises as its capabilities and work from there (for the most part).
-This means (hopefully) we can support every scanner and every holder with a single codebase (although please test and let me know)!
-
-The code is broken down into several layers of independent abstractions
-- Transport: Defines what moving SCSI bytes is for the different OSes and physical layer (USB/FireWire)
-- Protocol: An implementation of the Nikon spec via serialization and deserialization of bytes as they come off the wire. This module does no IO and is just byte-oriented.
-- Session: Combines a trait object of the Transport (type erasure) with the methods from Protocol. This wraps scanner state (like global units) and provides functions that essentially perform the spec's listed actions.
-- Scan: Combine the methods from Session to perform high-level scan operations. This asks the scanner what it can do and then orders session operations to do it.
-
-### Why Rust
-
-I'm impatient and don't have time for runtimes, garbage collection, and dumb compilers.
-I like types, memory safety, correctness, and speed.
-Rust's model fits this better than any language, plus it has great tooling and libraries for the low-level programming in this crate.
-For the CLI user, you get one ~5MB binary and *that's it*, no messing around.
-I'm not super interested in a GUI right now, but that's the library part of this code base.
-Please go make one (hopefully also in Rust)!
+- [Transport](src/transport) sends SCSI commands over USB or FireWire.
+- [Protocol](src/protocol) encodes and decodes the [Nikon scanner commands](docs/README.md).
+- [Session](src/session) tracks device state and issues commands.
+- [Scan](src/scan) handles framing, metering, capture and image processing.
 
 ## License
 

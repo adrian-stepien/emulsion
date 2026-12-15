@@ -1,7 +1,4 @@
-//! Host metering, a port of Nikon Scan's `CNkIPPrescan::Execute`
-//!
-//! LS5000.md3 Mac `1009eb50`, LS9000.md3 `10044d90`. Each number is Nikon's,
-//! from the decompiled function that the item names.
+//! Set channel exposures from prescan levels using Nikon Scan's metering rules.
 
 pub(crate) mod negative;
 
@@ -47,13 +44,13 @@ pub(crate) enum Step {
     Done(Vec<u32>),
 }
 
-/// Nikon Scan's infrared target, 85% of full scale (Mac `100a005c`)
+/// Nikon Scan's infrared target, 85% of full scale
 pub const INFRARED_TARGET: f32 = 0.85;
 
 /// Nikon Scan's maximum exposure, whatever the unit allows
 const MAX_EXPOSURE: u32 = 0x3ff_ffff;
 
-/// Nikon Scan's film base density if the thumbnail gives none (`ReadBaseDensity`, Mac `100a1970`)
+/// Nikon Scan's film base density if the thumbnail gives none
 pub(crate) const DEFAULT_BASE_DENSITY: [f64; 3] = [0.316, 0.737, 0.886];
 
 impl Metering {
@@ -73,7 +70,7 @@ impl Metering {
         !film.is_negative()
     }
 
-    /// The prescan exposures from the start-up `base` (`CNkIPPreviewScan::SetDataInfo`, Mac `1009c320`)
+    /// Apply the film-specific starting factors to each window exposure.
     pub(crate) fn seed(&self, windows: &[Window], base: &[u32]) -> Vec<u32> {
         let factors = match self.film {
             Film::Negative => [1.65959, 3.98107, 5.37032],
@@ -88,7 +85,7 @@ impl Metering {
             .collect()
     }
 
-    /// The number of the last prescan, which gets no correction (`SetDataInfo` `+0x48`, Mac `1009e250`)
+    /// Stop adjusting exposures after this many prescans.
     fn passes(&self) -> usize {
         if self.film.is_negative() { 3 } else { 2 }
     }
@@ -140,7 +137,7 @@ impl Metering {
             }
         }
 
-        // Below half scale, go to 90% and prescan again; if clipped, restart (`100a0068`, `100a0b4c`)
+        // Aim for 90% on dim channels and restart clipped channels from the base exposure.
         if pass < self.passes() {
             let mut again = false;
             for (&i, &level) in colors.iter().zip(&levels) {
@@ -201,7 +198,7 @@ impl Metering {
         Ok(Step::Done(self.positive(caps, &colors, &levels, next)))
     }
 
-    /// A positive's exposures, with the brightest sample at full scale (Mac `100a04a4`)
+    /// A positive's exposures, with the brightest sample at full scale
     fn positive(
         &self,
         caps: &Capabilities,
@@ -217,7 +214,7 @@ impl Metering {
         self.limit(caps, next)
     }
 
-    /// The restart factor on the base for clipped channel `c` (Win `100ced78`, Mac `100a018c`)
+    /// Multiplier for the original exposure after channel `c` clips on this pass.
     fn clipped(&self, c: usize, pass: usize) -> f64 {
         const COLOR: [[f64; 4]; 3] = [
             [1.65959, 1.15942, 0.9, 0.9],
@@ -237,8 +234,7 @@ impl Metering {
         }
     }
 
-    /// The measured crop in prescan pixels (LS5000.md3 Mac `1009e250`, LS4000.md3 `10034f6a`,
-    /// LS9000.md3 `1003a780`)
+    /// Area used for metering, in prescan pixels.
     fn crop(&self, caps: &Capabilities, window: &Window, image: &Image) -> Crop {
         let ls40 = caps.address.x_axis.optical_dpi != 4000;
         let n = u32::from(prescan_divisor(caps));
@@ -247,8 +243,8 @@ impl Metering {
             None => match self.format {
                 Some(FilmFormat::F135) if ls40 => Some([36, 249, 51, 381].map(|v| v * n)),
                 Some(FilmFormat::F135) => Some([36, 245, 50, 375].map(|v| v * n)),
-                Some(FilmFormat::IX240) if ls40 => Some([0x1d, 0xb6, 0x22, 0x121].map(|v| v * n)),
-                Some(FilmFormat::IX240) => Some([0x1c, 0xb2, 0x21, 0x11b].map(|v| v * n)),
+                Some(FilmFormat::IX240) if ls40 => Some([29, 182, 34, 289].map(|v| v * n)),
+                Some(FilmFormat::IX240) => Some([28, 178, 33, 283].map(|v| v * n)),
                 Some(FilmFormat::F645) => Some([547, 8417, 675, 6021]),
                 Some(FilmFormat::F66) => Some([547, 8417, 675, 8289]),
                 Some(FilmFormat::F67) => Some([547, 8417, 675, 10341]),
@@ -282,8 +278,7 @@ impl Metering {
 }
 
 /// The 35mm crop of Nikon Scan in prescan pixels, from the adapter, the holder and the film.
-/// `Some(None)` is the full prescan. `None` is an adapter that is not known (LS5000.md3
-/// `1003c1f0`, LS4000.md3 `10034bd0`)
+/// Return `Some(None)` to use the entire prescan, or `None` for an unknown adapter.
 fn adapter_crop(caps: &Capabilities, film: Film) -> Option<Option<[u32; 4]>> {
     if caps.identity.is_mf_scanner() {
         return None;
@@ -291,14 +286,14 @@ fn adapter_crop(caps: &Capabilities, film: Film) -> Option<Option<[u32; 4]>> {
     let ls40 = caps.address.x_axis.optical_dpi != 4000;
     let fh3 = matches!(caps.holder.as_deref(), Some("FH-3" | "FH3"));
     let crop = match (caps.adapter.as_deref()?, film.is_negative(), ls40) {
-        ("240", true, false) => [0x1c, 0xb2, 0x21, 0x11b],
-        ("240", true, true) => [0x1d, 0xb6, 0x22, 0x121],
+        ("240", true, false) => [28, 178, 33, 283],
+        ("240", true, true) => [29, 182, 34, 289],
         ("Mount" | "Feeder" | "Strip" | "6Strip" | "36Strip", true, false) => [36, 245, 50, 375],
         ("Mount" | "Feeder" | "Strip" | "6Strip" | "36Strip", true, true) => [36, 249, 51, 381],
-        ("Strip" | "6Strip" | "36Strip", false, false) => [0, 0x119, 0x13, 0x196],
-        ("Strip" | "6Strip" | "36Strip", false, true) => [0, 0x11e, 0x13, 0x19d],
-        ("Mount", false, false) if fh3 => [0, 0x119, 9, 0x192],
-        ("Mount", false, true) if fh3 => [0, 0x11e, 0xa, 0x199],
+        ("Strip" | "6Strip" | "36Strip", false, false) => [0, 281, 19, 406],
+        ("Strip" | "6Strip" | "36Strip", false, true) => [0, 286, 19, 413],
+        ("Mount", false, false) if fh3 => [0, 281, 9, 402],
+        ("Mount", false, true) if fh3 => [0, 286, 10, 409],
         ("Mount" | "Feeder" | "240", false, _) => return Some(None),
         _ => return None,
     };
@@ -306,7 +301,7 @@ fn adapter_crop(caps: &Capabilities, film: Film) -> Option<Option<[u32; 4]>> {
 }
 
 /// The optical resolution divided by the 35mm prescan resolution. This is 14 on a 4000 dpi
-/// unit and 10 on the 2900 dpi LS-40 (LS4000.md3 `10034dc8`)
+/// unit and 10 on the 2900 dpi LS-40
 pub(crate) fn prescan_divisor(caps: &Capabilities) -> u16 {
     if caps.address.x_axis.optical_dpi == 4000 {
         14
@@ -448,7 +443,7 @@ mod tests {
         thumbnail::base_density(&image, ratio).expect("a base density")
     }
 
-    /// A 35mm unit selects the crop from its adapter, its holder and the film (LS5000.md3 `1003c1f0`)
+    /// A 35mm unit selects the crop from its adapter, its holder and the film
     #[test]
     fn a_35mm_unit_crops_by_adapter_holder_and_film() {
         let planes = vec![vec![0u16; 281 * 425]; 3];
@@ -482,7 +477,7 @@ mod tests {
         assert_eq!(crop("240", None, Film::Positive), whole);
     }
 
-    /// The LS-40 has its own 135 crop (LS4000.md3 `10035021`)
+    /// The LS-40 has its own 135 crop
     #[test]
     fn the_ls40_has_its_own_135_crop() {
         let planes = vec![vec![0u16; 400 * 600]; 3];

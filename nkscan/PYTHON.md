@@ -1,24 +1,15 @@
 # nkscan for Python
 
-We include python bindings to the library component via PyO3.
-Most useful library features are exported to design python-based applications and GUIs.
-Data is passed from rust to python with zero-copy numpy pointers, so we should keep some semblance of speed (although you get what you pay for with python).
+## Build from source
 
-The bindings need Python 3.13+.
+Use a Python 3.13 or newer virtual environment. From `nkscan/`, build the bindings against the same driver as Emulsion.
 
-## Building from scratch
-
-```bash
-pip install maturin
-maturin develop --features python   # editable install into the active venv
-# or: maturin build --release --features python --out dist
+```sh
+python -m pip install maturin
+maturin develop --features python
 ```
 
-You can also just install from PyPI with
-
-```bash
-pip install nkscan
-```
+To build a wheel, run `maturin build --release --features python --out dist`. The package on PyPI follows the upstream project.
 
 ## Quick start
 

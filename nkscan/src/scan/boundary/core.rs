@@ -1,4 +1,4 @@
-//! The steps that `CBoundarySearch` (LS5000.md3) and `CBrownieBoundarySearch` (LS9000.md3) share
+//! Shared thumbnail analysis for 35 mm and medium-format film.
 
 /// An 8-bit analysis image: rows run across the film, columns along it
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl Gray {
         Some(())
     }
 
-    /// `MakeHistgram`: 256 bins over the whole image
+    /// 256 bins over the whole image
     pub fn histogram(&self) -> [u32; 256] {
         let mut hist = [0u32; 256];
         for &v in &self.px {
@@ -47,7 +47,7 @@ impl Gray {
         hist
     }
 
-    /// `GetMaxGrayscaleValue`: the brightest pixel of a column
+    /// The brightest pixel of a column
     pub fn column_max(&self, x: usize) -> u8 {
         self.column(x).max().unwrap_or(0)
     }
@@ -65,7 +65,7 @@ impl Gray {
             .map_or(u8::MAX, |t| t as u8)
     }
 
-    /// `AccumulateImage`: the number of pixels at or below `t` in each column
+    /// The number of pixels at or below `t` in each column
     pub fn dark_counts(&self, t: u8) -> Vec<i64> {
         (0..self.w)
             .map(|x| self.column(x).filter(|&v| v <= t).count() as i64)
@@ -73,8 +73,9 @@ impl Gray {
     }
 }
 
-/// A profile read before column 0: Nikon reads the Win32 heap header there, which changes its frames
-fn heap_header(i: i64) -> i64 {
+/// The first two lookups left of the image affect the position of the first frame.
+/// Use the border values observed in Nikon Scan without indexing outside the strip.
+fn left_border(i: i64) -> i64 {
     match i {
         -1 => 0x0008_0701,
         -2 => 0x0241_0241,
@@ -86,7 +87,7 @@ fn heap_header(i: i64) -> i64 {
 pub(crate) fn read(profile: &[i64], i: i64) -> i64 {
     match usize::try_from(i) {
         Ok(i) => profile.get(i).copied().unwrap_or(0),
-        Err(_) => heap_header(i),
+        Err(_) => left_border(i),
     }
 }
 
@@ -107,14 +108,14 @@ pub(crate) fn argmax_from_right(profile: &[i64]) -> (i64, i64) {
     climb(profile, (0, 0), (0..profile.len() as i64 - 1).rev())
 }
 
-/// `FindPeekBetweenTwo`: the rightmost maximum of `[a, b]`, or `a + 2` if all are zero
+/// The rightmost maximum of `[a, b]`, or `a + 2` if all are zero
 pub(crate) fn peak_between(profile: &[i64], a: i64, b: i64) -> i64 {
     let last = profile.len() as i64 - 1;
     let (a, b) = (a.min(b).clamp(0, last), a.max(b).clamp(0, last));
     climb(profile, (0, a + 2), (a..=b).rev()).1
 }
 
-/// `CountPeek`: the full-height columns, less runs longer than 100 that are not at the right edge
+/// The full-height columns, less runs longer than 100 that are not at the right edge
 pub(crate) fn count_peaks(profile: &[i64], h: usize) -> i64 {
     let h = h as i64;
     let runs: Vec<&[i64]> = profile.chunk_by(|a, b| (*a == h) == (*b == h)).collect();
@@ -129,15 +130,15 @@ pub(crate) fn count_peaks(profile: &[i64], h: usize) -> i64 {
         .sum()
 }
 
-/// `GetEdgeFromBlackFilm`: set unexposed leader and the dark tail of the strip to zero
+/// Set unexposed leader and the dark tail of the strip to zero
 pub(crate) fn edge_from_black_film(acc: &mut [i64], h: usize) {
     let w = acc.len();
-    let floor = h as i64 - 0xf;
+    let floor = h as i64 - 15;
     let mut blank = Vec::new();
     let mut x = 0;
     for run in acc.chunk_by(|a, b| (*a >= floor) == (*b >= floor)) {
         let len = run.len();
-        if run[0] >= floor && len > 0x78 {
+        if run[0] >= floor && len > 120 {
             blank.push(if x < 10 {
                 0..(len + x).saturating_sub(8)
             } else if w < len + x + 10 {
@@ -160,14 +161,14 @@ pub(crate) fn edge_from_black_film(acc: &mut [i64], h: usize) {
     acc[w - tail..].fill(0);
 }
 
-/// `CheckEndAddress` (LS5000 `1008d5b0`, LS9000 `100979e0`): the frame end, up to 4 columns left
+/// The frame end, up to 4 columns left
 pub(crate) fn check_end(img: &Gray, acc2: &[i64], mut p: i64) -> i64 {
     if p <= 9 {
         return p;
     }
     for i in (p - 4..p).rev() {
         let m = i64::from(img.column_max(i as usize));
-        if acc2[i as usize] == 0 || m > 0x14 {
+        if acc2[i as usize] == 0 || m > 20 {
             return i + 1;
         }
         if m < 5 {
@@ -177,7 +178,7 @@ pub(crate) fn check_end(img: &Gray, acc2: &[i64], mut p: i64) -> i64 {
     p
 }
 
-/// `GetLastLineOfLastFrame` (LS5000 `1008dcd0`, LS9000 `10098140`): the last line near `end`
+/// The last line near `end`
 pub(crate) fn last_line(img: &Gray, acc2: &[i64], end: i64, lim: i64) -> i64 {
     let w = img.w as i64;
     if end >= w {
@@ -187,7 +188,7 @@ pub(crate) fn last_line(img: &Gray, acc2: &[i64], end: i64, lim: i64) -> i64 {
     check_end(img, acc2, at) - 1
 }
 
-/// `GetFrameByAccImage`: each frame's last line, from the gap before the next frame
+/// Each frame's last line, from the gap before the next frame
 pub(crate) fn ends(
     img: &Gray,
     acc2: &[i64],
@@ -227,9 +228,9 @@ pub(crate) struct Geometry<F: Fn(i64) -> i64> {
     pub max_width: F,
 }
 
-/// `AccumulateMain`: dark counts at the highest percentile (27 to 9) with at most `limit` full columns
+/// Dark counts at the highest percentile (27 to 9) with at most `limit` full columns
 pub(crate) fn lower_percentile(img: &Gray, limit: i64) -> Vec<i64> {
-    let mut pct = 0x1b;
+    let mut pct = 27;
     loop {
         // MakeBinaryImage and AccumulateImage
         let colsum = img.dark_counts(img.percentile(pct));
@@ -238,13 +239,13 @@ pub(crate) fn lower_percentile(img: &Gray, limit: i64) -> Vec<i64> {
         }
         pct -= match pct {
             ..6 => 1,
-            6..0x15 => 2,
+            6..21 => 2,
             _ => 3,
         };
     }
 }
 
-/// The start of `GetFrameByAccImage`: the profile, and whether column 0 was set to full height
+/// Build the gap profile and report whether the first column was forced to full height.
 pub(crate) fn gap_profile(mut acc: Vec<i64>, h: usize, margin: i64) -> (Vec<i64>, bool) {
     edge_from_black_film(&mut acc, h);
     let h = h as i64;
@@ -255,7 +256,7 @@ pub(crate) fn gap_profile(mut acc: Vec<i64>, h: usize, margin: i64) -> (Vec<i64>
     (acc, forced)
 }
 
-/// `ComplementBoundary`: add boundaries until there are `n`
+/// Add boundaries until there are `n`
 pub(crate) fn complement<F: Fn(i64) -> i64>(
     acc2: &[i64],
     mut st: Vec<i64>,
@@ -296,7 +297,7 @@ pub(crate) fn complement<F: Fn(i64) -> i64>(
         let (a, b) = (st[i], st[i + 1]);
         let span = b - a;
         let lim = mw(a) + g.gap;
-        if span <= lim + 0x14 {
+        if span <= lim + 20 {
             continue;
         }
         let fits = |part: i64| g.min + g.gap < part && part < lim;
@@ -315,8 +316,8 @@ pub(crate) fn complement<F: Fn(i64) -> i64>(
     // Then add at the end that has space
     while st.len() < n {
         let (s0, last) = (st[0], st[st.len() - 1]);
-        let left = s0 - g.min + 0x1e;
-        let right = w - g.min - last - 0x5a;
+        let left = s0 - g.min + 30;
+        let right = w - g.min - last - 90;
         st.push(if left <= 0 && right <= 0 {
             last
         } else if right < left {
@@ -329,9 +330,9 @@ pub(crate) fn complement<F: Fn(i64) -> i64>(
     st
 }
 
-/// The end of `GetFrameByAccImage` and `Execute`: each frame's first and last line
+/// Pair each frame start with its last line.
 ///
-/// Starts after the first `n` only go into the last sort (`SortFrameNumber`), which moves no end.
+/// Starts after the first `n` only go into the last sort, which moves no end.
 pub(crate) fn finish<F: Fn(i64) -> i64>(
     img: &Gray,
     acc2: &[i64],

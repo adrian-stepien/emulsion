@@ -1,7 +1,4 @@
-//! A negative's exposures from a prescan, a port of Nikon Scan's `CNegaAlgorithm::Process`
-//!
-//! LS5000.md3 Win `10011840`, Mac `1015ede0`; LS9000.md3 `100148e0`. The port
-//! stops at the exposures and does not make the inversion lookup.
+//! Fit Nikon Scan's film response curves to a prescan to meter negatives.
 
 use crate::protocol::decode::Image;
 
@@ -11,7 +8,7 @@ pub(crate) struct Curve {
     density: [[f64; 32]; 3],
 }
 
-/// Color negative (LS5000.md3 `0x100ce578`, LS9000.md3 `0x100dc670`)
+/// Nikon Scan response for color negative film.
 pub(crate) const COLOR_NEGATIVE: Curve = Curve {
     log_exposure: [
         -3.5, -3.4142, -3.2142, -3.0, -2.9435, -2.9173, -2.7692, -2.6892, -2.6142, -2.4142,
@@ -37,7 +34,7 @@ pub(crate) const COLOR_NEGATIVE: Curve = Curve {
     ],
 };
 
-/// Black and white negative, mode 21h (LS5000.md3 `0x100ce978`, LS9000.md3 `0x100dca70`)
+/// Nikon Scan response for black and white negatives (mode 21h).
 pub(crate) const MONOCHROME_NEGATIVE: Curve = Curve {
     log_exposure: [
         -1.5, -1.4, -1.3, -1.2, -1.1, -1.0, -0.9, -0.8, -0.7, -0.6, -0.5, -0.4, -0.3, -0.2, -0.1,
@@ -133,7 +130,7 @@ pub(crate) fn exposures(image: &Image, crop: Crop, i: &Inputs) -> Option<[u32; 3
         std::array::from_fn(|c| (shadow_e[c] - fog_e[c], highlight_e[c] - fog_e[c]));
     let (shift_r, shift_b) = auto_film_mode(range, shadow_e, highlight_e);
 
-    // ShiftFilmCurve (1000f3f0): move red and blue along log exposure
+    // Align the red and blue curves on the log-exposure axis.
     let shifted: [[f64; 32]; 3] = [t.map(|v| v - shift_r), *t, t.map(|v| v + shift_b)];
     let at = |c: usize, x: f64| interpolate(&curve[c], &shifted[c], x);
 
@@ -174,7 +171,7 @@ pub(crate) fn exposures(image: &Image, crop: Crop, i: &Inputs) -> Option<[u32; 3
     }))
 }
 
-/// `Tanten` (`100100d0`): each channel's ends in `crop`, for all pixels and for the neutral pixels
+/// Measure channel limits across the crop and across its neutral pixels.
 ///
 /// A pixel is neutral if it is within a factor of 3 of gray against one other channel. After 90%
 /// of the pixels are not neutral, all pixels count.
@@ -233,7 +230,7 @@ fn end_points(image: &Image, crop: Crop, i: &Inputs, scale: [f64; 3]) -> Option<
     Some((all?.try_into().ok()?, gray?.try_into().ok()?))
 }
 
-/// `AutoFilmMode` (`10010950`): the shifts of the red and blue curves that make a neutral neutral
+/// Align red and blue with green at the neutral point.
 fn auto_film_mode(range: [(f64, f64); 3], shadow: [f64; 3], highlight: [f64; 3]) -> (f64, f64) {
     let [(lr, hr), (lg, hg), (lb, hb)] = range;
     let g = lg - hg;
@@ -250,7 +247,7 @@ fn auto_film_mode(range: [(f64, f64); 3], shadow: [f64; 3], highlight: [f64; 3])
     )
 }
 
-/// `ExpandExposure` (`10010b20`): make a short range wider and keep the highlights off the shoulder
+/// Widen a narrow exposure range without pushing highlights into the shoulder.
 fn expand_exposure(
     weight: f64,
     highlight_over: f64,
@@ -278,7 +275,7 @@ fn expand_exposure(
     }
 }
 
-/// `GetComplementedValue` (`1000f470`): linear interpolation of `x` from `xs` to `ys`
+/// Interpolate between neighboring points on the film curve.
 fn interpolate(xs: &[f64; 32], ys: &[f64; 32], x: f64) -> f64 {
     let Some(i) = (1..32).find(|&i| x < xs[i]) else {
         return ys[31];

@@ -76,15 +76,10 @@ fn top_of(caps: &Capabilities, middle: u32, format: u32) -> Option<u32> {
     )
 }
 
-/// Nikon Scan's thumbnail exposure factors on the start-up exposure, by film and holder or adapter
+/// Scale the start-up exposure for a thumbnail. Return `None` if the adapter skips it.
 ///
-/// `CNkThumbSourceData::SetDataInfo` (LS5000.md3 Mac `1012b430`, LS9000.md3 `10017910`).
-/// `None` if Nikon Scan takes no thumbnail.
-///
-/// LS4000.md3 (`10011dc0`) and LS8000.md3 (`100161d0`) have other positive and
-/// Kodachrome rows. We use the rows of the newer modules on all units. A
-/// factor only sets the brightness of the thumbnail, because
-/// [`framing`] divides it out of the base density.
+/// Use Nikon Scan's LS-5000 and LS-9000 factors on all models. [`framing`]
+/// divides them out before measuring film base density.
 pub fn exposure_factors(caps: &Capabilities, film: Film) -> Option<[f64; 3]> {
     const POSITIVE: [f64; 3] = [1.186, 1.21, 1.259];
     const NEGATIVE: [f64; 3] = [1.231, 2.844, 3.839];
@@ -119,11 +114,8 @@ pub fn exposure_factors(caps: &Capabilities, film: Film) -> Option<[f64; 3]> {
     Some(row)
 }
 
-/// Nikon Scan's film base density off a thumbnail (`GetBaseDensity`, LS5000.md3 Mac `10139370`)
-///
-/// The same function is in LS4000.md3 (`100794a0`) and LS5000.md3 (`10088810`).
-///
-/// `ratio` is the start-up exposure over the thumbnail exposure. `None` if the thumbnail is short.
+/// Estimate film base density using the ratio of start-up to thumbnail exposure.
+/// A short thumbnail has too few lines to sample.
 pub(crate) fn base_density(image: &Image, ratio: [f64; 3]) -> Option<[f64; 3]> {
     const LINES: std::ops::Range<usize> = 0x4b..0xe1;
     const RANGE: [(f64, f64); 3] = [(0.121, 0.526), (0.459, 0.969), (0.654, 1.137)];
@@ -246,20 +238,12 @@ fn opening(caps: &Capabilities) -> (u32, u32) {
     }
 }
 
-/// The origin and size of Nikon Scan's thumbnail window
+/// Choose the thumbnail area in scanner coordinates.
 ///
-/// Nikon Scan selects the window by holder or adapter:
-/// - FH-869S and FH-869G: from the left of the first image, as wide as the
-///   opening, to the Y maximum address. LS9000.md3 `1008d6b0`, LS8000.md3
-///   `1008a4d0`. These are the holders that take Boundary Information after
-///   the thumbnail (LS9000 2-11-6).
-/// - All other holders: the full addressable area, one pass for all frames
-///   and strips. LS9000.md3 `1008dd50`, LS8000.md3 `10088560`.
-/// - IA-20: the X boundary wide, and one Y boundary for each loaded frame.
-///   LS5000.md3 `10083ba0`. This is the Y maximum address plus one (LS5000
-///   2-2-2-3, note 3).
-/// - Strip adapters: the X boundary wide, to the Y maximum address.
-///   `CSAThumbManager::CreateRect`, LS5000.md3 Mac `10047270`.
+/// The FH-869S and FH-869G use the first opening and report frame boundaries
+/// after the thumbnail (LS-9000 §2-11-6). Other holders use the full area.
+/// The IA-20 covers one frame pitch per loaded frame (LS-5000 §2-2-2-3).
+/// Strip adapters use the full feed range.
 fn area(caps: &Capabilities) -> ((u32, u32), (u32, u32)) {
     let (x, y) = (&caps.address.x_axis, &caps.address.y_axis);
     let full = |axis: &Axis| axis.address_range.last - axis.address_range.start + 1;

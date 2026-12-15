@@ -36,7 +36,7 @@ fn key(caps: &Capabilities, film: Film, format: Option<FilmFormat>) -> String {
 }
 
 impl Discovery {
-    /// Encode for [`resume`]. Nikon Scan also keeps its table and thumbnail until eject (LS5000.md3 `FUN_10018e10`)
+    /// Save the thumbnail and frame table for [`resume`] while the strip stays loaded.
     ///
     /// `samples` is the thumbnail from [`discover`](super::framing::discover), and `film` and `format` are its arguments
     pub fn to_bytes(

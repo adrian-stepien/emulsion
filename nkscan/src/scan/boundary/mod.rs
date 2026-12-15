@@ -1,8 +1,7 @@
-//! Frame detection on a thumbnail, a port of Nikon Scan 4.0.2's
+//! Find frame boundaries in a thumbnail using Nikon Scan's layout rules.
 //!
-//! [`perforation`] is for a unit that counts perforations (8Eh, 8Fh), and
-//! [`rectangle`] is for 120 film (88h). Each number is Nikon's, from the
-//! decompiled function that the item names.
+//! [`perforation`] handles 35 mm strips with perforation records (8Eh and 8Fh).
+//! [`rectangle`] handles 120 film in holders with frame rectangles (88h).
 
 mod core;
 #[cfg(test)]
@@ -16,7 +15,7 @@ use core::Gray;
 /// Nikon Scan's inverting lookup for negatives, 256 entries each for red, green and blue
 static NEGATIVE_LUT: &[u8; 768] = include_bytes!("negative_lut.bin");
 
-/// LS5000.md3's 8-bit positive (`1008a630`): 255 if the high byte is set, else the low byte
+/// The LS-5000 clips samples above 255 before measuring the frame edges.
 pub(crate) fn saturating(u: u16, shift: u32) -> u8 {
     if u > 0xff {
         255
@@ -25,12 +24,12 @@ pub(crate) fn saturating(u: u16, shift: u32) -> u8 {
     }
 }
 
-/// LS9000.md3's 8-bit positive sample: the top 8 bits (`10094d60`)
+/// The LS-9000 uses the top eight bits of each sample.
 pub(crate) fn top_bits(u: u16, shift: u32) -> u8 {
     (u >> shift) as u8
 }
 
-/// `ThumbnailAnalyze`, `MakeACopyOfImage`, `RotateImage`: the 8-bit image of `columns`, `lines` long
+/// Convert the selected columns to an 8-bit grayscale strip in feed order.
 ///
 /// Lines after `columns` are zero samples, and the negative lookup also applies to them.
 pub(crate) fn analysis_image(

@@ -1,7 +1,4 @@
-//! An implementation of IR-based dust removal following @a6o's [openICE](https://github.com/a6o/openICE)
-//!
-//! Some design notes: gotta go fast at all costs.
-//! I don't care about matchin Nikon bit-for-bit. It need to look correct and not waste my time.
+//! Infrared dust removal based on the [openICE pipeline](https://github.com/a6o/openICE/blob/master/docs/pipeline.md).
 
 use crate::scan::profile::Film;
 use rayon::prelude::*;
@@ -9,10 +6,10 @@ use std::sync::LazyLock;
 
 // -----  constants
 
-/// The R->IR leakage ICE uses for a positive when no clear tile measures one (ICEDLL.dll 3.0.0.4012, 0x109cc0a8)
+/// Default red-to-infrared leakage for positive film when no tile is clear.
 const POSITIVE_LEAKAGE: f32 = 0.14;
 
-/// The R->IR leakage ICE uses for a negative when no clear tile measures one (ICEDLL.dll 3.0.0.4012, 0x109cc0a4)
+/// Default red-to-infrared leakage for negative film when no tile is clear.
 const NEGATIVE_LEAKAGE: f32 = 0.17;
 
 /// The maximum value of a 16-bit sample
@@ -21,7 +18,7 @@ const M: f32 = 65535.0;
 /// The raw IR value above which film counts as "clear"
 const TAU: f32 = 8847.23;
 
-/// Only consider dye leakage between these values (+/-). Another strange Nikon constant.
+/// Maximum absolute dye leakage accepted during calibration.
 const SLOPE_LIMIT: f32 = 0.2;
 
 /// Weight floor
@@ -33,7 +30,7 @@ const B_ANCHOR: f32 = 0.98;
 /// Dust floor anchor: `phi = D(floor(0.065M))`
 const PHI_ANCHOR: f32 = 0.065;
 
-/// What resolution we switch to the weird nikon horizontally-adjecent pixel thing
+/// Above this resolution, use the minimum gate across three adjacent columns.
 const MIN3_DPI: u32 = 550;
 
 /// Detail-band gain, indexed by [`Quality`]

@@ -319,8 +319,8 @@ impl Recipe {
             && self.dpi < caps.address.x_axis.optical_dpi;
         let fast = caps.set_window.mode.contains(ScanMode::HIGH_SPEED);
 
-        // Byte 43 is normal quality in every captured scan but the preview, and
-        // the LS-5000 does not offer high speed at all but does send HIGH_SPEED during a metering pass? huh?
+        // Request high speed only for reduced-resolution multi-line previews
+        // on scanners that advertise this mode.
         let mut mode = match native && fast {
             true => ScanMode::HIGH_SPEED,
             false => ScanMode::NORMAL_QUALITY,

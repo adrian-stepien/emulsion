@@ -726,47 +726,30 @@ mod tests {
         assert!(d.complete());
     }
 
-    /// A real 666 dpi pass off an LS-9000, 1494 x 1494 x 3 at 16 bits, decoded
-    /// in the 256 KB pieces the transport hands over
-    ///
-    /// `scan.raw` is a scratch dump whatever the last run happened to write, so
-    /// this checks it is the pass in question and reports out if it is not
+    // The 256 KiB transport blocks split the LS-9000's 1494-pixel lines.
     #[test]
-    fn a_real_pass_decodes_into_a_photograph() {
-        let Ok(raw) = std::fs::read("scan.raw") else {
-            eprintln!("no scan.raw, skipping");
-            return;
-        };
-        let (w, h) = (1494usize, 1494usize);
-        let l = layout(w as u32, h as u32, vec![1, 2, 3]);
-        let (mut d, mut samples) = buffers(&l);
-        let expected = samples.colors.iter().map(Vec::len).sum::<usize>() * 2;
-        if raw.len() != expected {
-            eprintln!(
-                "scan.raw is {} bytes, not the {expected} of a single-line {w}x{h} pass, skipping",
-                raw.len(),
-            );
-            return;
+    fn decodes_a_full_prescan_across_transport_blocks() {
+        const SIZE: usize = 1494;
+        let l = layout(SIZE as u32, SIZE as u32, vec![1, 2, 3]);
+        let (mut decoder, mut samples) = buffers(&l);
+        for block in stream(SIZE, SIZE, 3).chunks(256 * 1024) {
+            decoder.push(block, &mut samples).unwrap();
         }
-
-        for piece in raw.chunks(262_144) {
-            d.push(piece, &mut samples).unwrap();
-        }
-        assert!(d.complete());
-
-        // A photograph, not noise: neighboring pixels agree far better than
-        // distant ones. Scrambled planes would flatten the difference
-        let at = |y: usize, x: usize, c: usize| f64::from(samples.colors[c][y * w + x]);
-        let (mut near, mut far, mut n) = (0.0, 0.0, 0.0);
-        for y in (10..h - 10).step_by(37) {
-            for x in (10..w - 800).step_by(37) {
-                near += (at(y, x, 1) - at(y, x + 1, 1)).abs();
-                far += (at(y, x, 1) - at(y, x + 700, 1)).abs();
-                n += 1.0;
+        assert!(decoder.complete());
+        assert_eq!(samples.colors.len(), 3);
+        for (channel, plane) in samples.colors.iter().enumerate() {
+            assert_eq!(plane.len(), SIZE * SIZE);
+            for (row, line) in plane.as_chunks::<SIZE>().0.iter().enumerate() {
+                let sensor = SIZE - row - 1;
+                for (column, &value) in line.iter().enumerate() {
+                    let expected = (column * 1000 + sensor * 10 + channel) as u16;
+                    assert_eq!(
+                        value, expected,
+                        "channel {channel}, row {row}, column {column}"
+                    );
+                }
             }
         }
-        eprintln!("neighbor {:.0}, distant {:.0}", near / n, far / n);
-        assert!(near * 4.0 < far, "near {} far {}", near / n, far / n);
     }
 
     #[test]

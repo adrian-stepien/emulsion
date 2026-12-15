@@ -1,4 +1,4 @@
-//! `CBrownieBoundarySearch`, Nikon Scan's 120 frame search (LS9000.md3), for 88h rectangles
+//! Locate medium-format frames using the holder rectangles from command 88h.
 
 use super::{
     analysis_image,
@@ -13,10 +13,10 @@ use crate::{
     scan::profile::Film,
 };
 
-/// The FH-869S strip holder, for which `CutImageEdge` removes more of the ends
+/// Allow a wider masked area at each end of an FH-869S strip.
 const STRIP_HOLDER: u8 = 0x17;
 
-/// `Initialize` (`100976a0`): the frame pitch and gap in lines, and the frames in a strip
+/// The frame pitch and gap in lines, and the frames in a strip
 fn folder(format: FilmFormat) -> Option<(i64, i64, usize)> {
     Some(match format {
         FilmFormat::F645 => (138, 16, 4),
@@ -30,7 +30,7 @@ fn folder(format: FilmFormat) -> Option<(i64, i64, usize)> {
 
 /// The first and last thumbnail line of each frame on a 120 strip; `None` if Nikon Scan finds none
 ///
-/// `OffsetAnalyze` (`100964d0`): after a repeated frame, each frame is the last `1/N` of the strip.
+/// After a repeated frame, each frame is the last `1/N` of the strip.
 pub fn frames(
     image: &Image,
     film: Film,
@@ -55,7 +55,7 @@ pub fn frames(
     )
 }
 
-/// `CBrownieBoundarySearch::Execute` (`10098380`): each frame's first and last line
+/// Each frame's first and last line
 pub(crate) fn search(
     image: &Image,
     film: Film,
@@ -72,11 +72,10 @@ pub(crate) fn search(
         period: pitch + gap,
         length: pitch,
         window: 2 * gap,
-        // TellMeTheMaxWidth (10097580)
         max_width: |_| pitch + 5,
     };
 
-    // CutImageEdge(7) (10096fa0): remove seven rows at each edge, and the ends of the strip
+    // Ignore seven rows on each edge and the masked ends of the strip.
     let bound = img.w as i64;
     let (head, tail) = if holder == Some(STRIP_HOLDER) {
         (46, 18)
@@ -88,7 +87,7 @@ pub(crate) fn search(
     }
     img.crop_rows(7)?;
     img.crop_columns(head..img.w - tail);
-    // CutImageEnd (100970b0): remove empty trailing columns if a frame stays
+    // Remove empty trailing columns if a frame stays
     let w = img.w;
     let filled = |x: usize| {
         if negative {
@@ -102,11 +101,9 @@ pub(crate) fn search(
         img.crop_columns(0..end);
     }
 
-    // AccumulateMain (100980d0)
     let w = img.w as i64;
     let colsum = lower_percentile(&img, ((n as i64 + 1) * gap).max(w - pitch * n as i64));
 
-    // GetFrameByAccImage (100981a0)
     let (acc, forced) = gap_profile(colsum, img.h, 10);
     let starts = detect(&img, acc.clone(), acc.clone(), &geometry, head as i64);
     // With no boundary, Nikon Scan's `ComplementBoundary` reads stale memory. Thus no gap gives no frames.
@@ -117,26 +114,24 @@ pub(crate) fn search(
     Some(finish(&img, &acc, starts, n, forced, &geometry, bound))
 }
 
-/// `GetPeekWidth` (`10097590`): the last column of the peak at `x`, if it is wide enough for a gap
+/// The last column of the peak at `x`, if it is wide enough for a gap
 fn gap_end(acc: &[i64], h: i64, gap: i64, x: i64) -> Option<i64> {
     let thr = acc[x as usize] - 5;
     if thr < h - 20 || x == 0 {
         return None;
     }
     let high = |&i: &i64| acc[i as usize] >= thr;
-    let right = (x..(acc.len() as i64).min(x + 0x28))
-        .take_while(high)
-        .count() as i64;
-    let left = ((x - 0x27).max(0)..x).rev().take_while(high).count() as i64;
+    let right = (x..(acc.len() as i64).min(x + 40)).take_while(high).count() as i64;
+    let left = ((x - 39).max(0)..x).rev().take_while(high).count() as i64;
     (gap - 4 <= right + left || x < gap - 4).then_some(x + right - 1)
 }
 
-/// `CheckStartAddress` (`10097970`): the first line of the frame, at most four lines right of `p`
+/// The first line of the frame, at most four lines right of `p`
 fn check_start(img: &Gray, acc2: &[i64], mut p: i64) -> i64 {
     for i in p + 1..(p + 5).min(img.w as i64) {
         let m = i64::from(img.column_max(i as usize));
         let a = acc2[i as usize];
-        if a == 0 || m > 0x14 || (acc2[i as usize - 1] - a) as u32 > 0x14 {
+        if a == 0 || m > 20 || (acc2[i as usize - 1] - a) as u32 > 20 {
             return i - 1;
         }
         if m < 5 {
@@ -146,7 +141,7 @@ fn check_start(img: &Gray, acc2: &[i64], mut p: i64) -> i64 {
     p
 }
 
-/// `DetectBoundary` (`10097e60`): the boundaries, offset by the `head` columns that were cropped
+/// The boundaries, offset by the `head` columns that were cropped
 fn detect<F: Fn(i64) -> i64>(
     img: &Gray,
     mut acc: Vec<i64>,
