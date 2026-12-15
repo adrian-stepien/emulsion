@@ -6,6 +6,7 @@ mod native;
 mod webusb;
 
 use super::{BoxFuture, Completion, Data, Error, MaybeSend, Sense, Status, Transport};
+use crate::protocol::cdbs::{Abort, TestUnitReady};
 use crate::time::{Instant, sleep};
 use nusb::{
     DeviceInfo, Endpoint, Interface,
@@ -24,6 +25,16 @@ const PHASE_STATUS: u8 = 0x01;
 const PHASE_DATA_OUT: u8 = 0x02;
 const PHASE_DATA_IN: u8 = 0x03;
 const PHASE_BUSY: u8 = 0x04;
+
+/// The scanner requested a different transfer direction from the command.
+/// The text records the expected direction and byte count, never the data.
+#[derive(Debug, thiserror::Error)]
+pub enum UnexpectedPhase {
+    #[error("the unit asked for phase 03h but the command carries {0}")]
+    DataIn(String),
+    #[error("the unit asked for phase 02h but the command carries {0}")]
+    DataOut(String),
+}
 
 /// The first wait before asking a busy unit again, and the longest that wait
 /// becomes
@@ -457,11 +468,24 @@ impl<L: Link> Phases<L> {
                 ));
             }
             (p @ (PHASE_DATA_IN | PHASE_DATA_OUT), d) => {
-                return Err(io::Error::new(
+                let error = io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("the unit asked for phase {p:02X}h but the command carries {d:?}"),
+                    if p == PHASE_DATA_IN {
+                        UnexpectedPhase::DataIn(format!("{d:?}"))
+                    } else {
+                        UnexpectedPhase::DataOut(format!("{d:?}"))
+                    },
                 )
-                .into());
+                .into();
+                // A late read can arrive after the initial drain. Only replay
+                // readiness and abort, which are safe to run twice.
+                if p == PHASE_DATA_IN
+                    && matches!(d, Data::None)
+                    && (cdb == TestUnitReady.cdb() || cdb == Abort.cdb())
+                {
+                    return Ok(Attempt::Desync(error));
+                }
+                return Err(error);
             }
             (x, _) => {
                 return Ok(Attempt::Desync(
@@ -787,6 +811,55 @@ mod tests {
         ]);
         run(&mut unit, &TEST_UNIT_READY, Data::None).expect("command");
         assert!(!unit.dirty);
+    }
+
+    #[test]
+    fn readiness_and_abort_recover_a_late_data_phase_after_an_interrupted_read() {
+        let read = [0x28; 10];
+        for command in [TEST_UNIT_READY, Abort.cdb()] {
+            let mut unit = Script::new([
+                Step::Out(read.to_vec()),
+                check(),
+                phase(PHASE_DATA_IN),
+                Step::Silent,
+            ]);
+            assert!(matches!(
+                run(&mut unit, &read, Data::In(&mut [0; 8])),
+                Err(Error::Timeout(_))
+            ));
+
+            unit.link.steps.extend([
+                // The first drain sees nothing yet. The late reply arrives
+                // after the status-only command has been written.
+                Step::Silent,
+                Step::Out(command.to_vec()),
+                check(),
+                phase(PHASE_DATA_IN),
+                Step::In(vec![0xAA; 8]),
+                status(0, 0, 0),
+                Step::Silent,
+                Step::Out(command.to_vec()),
+                check(),
+                phase(PHASE_STATUS),
+                status(0, 0, 0),
+            ]);
+            run(&mut unit, &command, Data::None).expect("status after a late reply");
+            assert!(!unit.dirty);
+        }
+    }
+
+    #[test]
+    fn an_unexpected_data_phase_does_not_repeat_execute() {
+        let command = crate::protocol::cdbs::Execute.cdb();
+        let mut unit = Script::new([Step::Out(command.to_vec()), check(), phase(PHASE_DATA_IN)]);
+        let Err(Error::Io(error)) = run(&mut unit, &command, Data::None) else {
+            panic!("expected an unexpected data phase");
+        };
+        assert!(
+            matches!(error.get_ref().and_then(|e| e.downcast_ref::<UnexpectedPhase>()),
+            Some(UnexpectedPhase::DataIn(expected)) if expected == "None")
+        );
+        assert!(unit.dirty);
     }
 
     /// The drain reads the late answer to a phase check that timed out, then sends the command again

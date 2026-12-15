@@ -145,7 +145,7 @@ impl Session {
 }
 
 impl Session {
-    /// Stop a pass that was dropped unread. A browser cannot do this in `Drop`, so the next command does it
+    /// Stop a pass that could not be closed when its reader was dropped.
     pub(crate) async fn stop_unread(&mut self) -> Result<(), Error> {
         let Some(unread) = self.unread.take() else {
             return Ok(());
@@ -161,9 +161,8 @@ impl Session {
             surplus: 0,
         };
         let stopped = chunks.stop().await;
-        // Then its drop stores the pass in the session to try again
         if stopped.is_err() {
-            chunks.closed = false;
+            chunks.defer_stop();
         }
         stopped
     }
@@ -196,7 +195,6 @@ fn short(fault: &Fault) -> Option<u32> {
 }
 
 /// The position of a dropped pass, so the session can read the rest
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct Unread {
     layout: Layout,
     chunk: usize,
@@ -311,6 +309,15 @@ impl Chunks<'_> {
             self.drain().await;
         }
         Ok(())
+    }
+
+    fn defer_stop(&mut self) {
+        self.session.unread = Some(Unread {
+            layout: self.layout.clone(),
+            chunk: self.chunk,
+            remaining: self.remaining,
+            at: self.at,
+        });
     }
 
     /// Read off whatever the unit still holds, so the scan closes
@@ -430,21 +437,14 @@ impl Drop for Chunks<'_> {
         info!(remaining = self.remaining, "stopping the scan");
         // A browser cannot wait here, so the session stops the scan before its next command
         #[cfg(target_arch = "wasm32")]
-        {
-            self.session.unread = Some(Unread {
-                layout: self.layout.clone(),
-                chunk: self.chunk,
-                remaining: self.remaining,
-                at: self.at,
-            });
-        }
+        self.defer_stop();
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(e) = super::block_on(self.stop()) {
+            self.defer_stop();
             warn!(
                 %e,
                 remaining = self.remaining,
-                "could not stop the scan, so it is left open - the next command \
-                 will be refused out of sequence"
+                "could not stop the scan, will try again before the next command"
             );
         }
     }

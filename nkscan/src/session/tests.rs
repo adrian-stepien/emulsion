@@ -1,0 +1,206 @@
+use super::*;
+use crate::{
+    protocol::caps::other::DataTypes,
+    transport::{BoxFuture, Sense, Status},
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const SCAN: [u8; 6] = [0x1B, 0, 0, 0, 0, 0];
+
+/// A unit that answers each command through a closure, given the CDB and
+/// the buffer of a data-in phase
+struct Unit<F>(F);
+
+impl<F: FnMut(&[u8], Data<'_>) -> Completion + Send> Transport for Unit<F> {
+    fn max_transfer(&self) -> usize {
+        65536
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        cdb: &'a [u8],
+        data: Data<'a>,
+        _: Duration,
+    ) -> BoxFuture<'a, Result<Completion, transport::Error>> {
+        let completion = (self.0)(cdb, data);
+        Box::pin(std::future::ready(Ok(completion)))
+    }
+}
+
+/// A unit whose SCAN asks for each job `next` gives, until it gives none,
+/// and whose cooperation record names the job last asked for. The count is
+/// how many SCANs it took
+fn asking(mut next: impl FnMut() -> Option<u8> + Send + 'static) -> (Session, Arc<AtomicUsize>) {
+    let scans = Arc::new(AtomicUsize::new(0));
+    let counted = scans.clone();
+    let mut job = 0;
+    let unit = Unit(
+        move |cdb: &[u8], data: Data<'_>| match (cdb[0], cdb.get(2)) {
+            (0x1B, _) => {
+                counted.fetch_add(1, Ordering::Relaxed);
+                match next() {
+                    Some(q) => {
+                        job = q;
+                        Completion {
+                            status: Status::CheckCondition,
+                            sense: Some(Sense {
+                                key: 0x09,
+                                asc: 0x80,
+                                ascq: q,
+                                tsc: None,
+                                ili: false,
+                                information: None,
+                                raw: Vec::new(),
+                            }),
+                            transferred: 0,
+                        }
+                    }
+                    None => Completion {
+                        status: Status::Good,
+                        sense: None,
+                        transferred: 0,
+                    },
+                }
+            }
+            // READ of the cooperation record: the 2-11-6 header, then the record
+            (0x28, Some(0x87)) => {
+                let Data::In(buf) = data else {
+                    panic!("READ should supply an incoming buffer");
+                };
+                let mut reply = vec![0x87, 8];
+                reply.extend((CooperativeAction::LENGTH as u32).to_be_bytes());
+                let mut record = [0u8; CooperativeAction::LENGTH];
+                record[0] = job;
+                reply.extend(record);
+                let n = reply.len().min(buf.len());
+                buf[..n].copy_from_slice(&reply[..n]);
+                Completion {
+                    status: Status::Good,
+                    sense: None,
+                    transferred: n,
+                }
+            }
+            _ => panic!("the unit was not expecting {cdb:02X?}"),
+        },
+    );
+
+    let mut caps = crate::scan::window::tests::caps();
+    caps.features.data_types |= DataTypes::COOP_PARAMS_READ;
+    let session = Session {
+        divisor: caps.address.x_axis.dpi_range.last,
+        caps,
+        transport: Box::new(unit),
+        frames: None,
+        curves: None,
+        reserved: false,
+        unread: None,
+        medium_changes: 0,
+    };
+    (session, scans)
+}
+
+fn scan(session: &mut Session) -> Result<(Completion, Vec<CooperativeAction>), Error> {
+    block_on(session.run_handshake(&SCAN, Data::None, Duration::from_secs(5)))
+}
+
+fn ls5000() -> Session {
+    use crate::protocol::caps::set_window::{AnalogControl, ScanKind, ScanMode};
+
+    let (mut session, _) = asking(|| None);
+    session.caps.identity.product = "LS-5000 ED".into();
+    session.caps.adapter = Some("Mount".into());
+    session.caps.address.x_axis.dpi_range.start = 285;
+    session.caps.address.y_axis.dpi_range.start = 285;
+    session.caps.set_window.kind = ScanKind::IMAGE;
+    session.caps.set_window.mode = ScanMode::NORMAL_QUALITY | ScanMode::MULTI_READING;
+    session.caps.set_window.aic = AnalogControl::EXPOSURE_VALUE;
+    session.caps.set_window.exposure = (1..=0x03ff_ffff).into();
+    session
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn checking_film_after_a_failed_abort_closes_the_old_pass_first() {
+    let mut session = ls5000();
+    session.caps.frames = None;
+    let mut replies = [
+        (0xC0, false), // The reader's drop could not abort.
+        (0xC0, false), // The first retry still cannot abort.
+        (0xC0, true),  // The next retry aborts before asking about the film.
+        (0x00, true),  // Wait for the abort to finish.
+        (0x00, true),  // Check that film is loaded.
+    ]
+    .into_iter();
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let (opcode, ok) = replies.next().expect("unexpected command");
+        assert_eq!(cdb[0], opcode);
+        assert!(matches!(data, Data::None));
+        Completion {
+            status: if ok {
+                Status::Good
+            } else {
+                Status::CheckCondition
+            },
+            sense: (!ok).then(|| Sense {
+                key: 5,
+                asc: 0x24,
+                ascq: 0,
+                tsc: None,
+                ili: false,
+                information: None,
+                raw: Vec::new(),
+            }),
+            transferred: 0,
+        }
+    }));
+    let layout = crate::protocol::image::Layout::single_line(8, 8, vec![1, 2, 3]);
+    drop(session.image_chunks(&layout).unwrap());
+    assert!(session.unread.is_some());
+    assert!(block_on(session.media_loaded()).is_err());
+    assert!(session.unread.is_some());
+    assert!(block_on(session.media_loaded()).unwrap());
+    assert!(session.unread.is_none());
+}
+
+/// Before a multi-reading pass, the LS-50 asks for Averaging, Truncate, then
+/// Averaging again. Its truncation job clears the averaging flag
+#[test]
+fn a_job_can_come_back_after_another() {
+    let mut jobs = [0x02, 0x06, 0x02].into_iter();
+    let (mut session, scans) = asking(move || jobs.next());
+    let (_, cooperations) = scan(&mut session).expect("the scan starts");
+    let kinds: Vec<Coop> = cooperations.iter().map(CooperativeAction::kind).collect();
+    assert_eq!(kinds, [Coop::Averaging, Coop::Truncate, Coop::Averaging]);
+    assert_eq!(scans.load(Ordering::Relaxed), 4);
+}
+
+/// Reading the record and re-issuing did not satisfy the job, so asking a
+/// third time would get the same answer
+#[test]
+fn the_same_job_straight_back_is_refused() {
+    let mut jobs = [0x02, 0x02].into_iter();
+    let (mut session, scans) = asking(move || jobs.next());
+    assert!(matches!(
+        scan(&mut session),
+        Err(Error::Unsupported {
+            op: "host cooperation",
+            ..
+        })
+    ));
+    assert_eq!(scans.load(Ordering::Relaxed), 2);
+}
+
+/// Two jobs that alternate with no end stop at the cap
+#[test]
+fn a_cycle_of_jobs_stops_at_the_cap() {
+    let mut jobs = [0x02, 0x06].into_iter().cycle();
+    let (mut session, scans) = asking(move || jobs.next());
+    assert!(matches!(
+        scan(&mut session),
+        Err(Error::Unsupported {
+            op: "host cooperation",
+            ..
+        })
+    ));
+    assert_eq!(scans.load(Ordering::Relaxed), MAX_COOPERATION + 1);
+}
