@@ -91,10 +91,12 @@ fn asking(mut next: impl FnMut() -> Option<u8> + Send + 'static) -> (Session, Ar
         caps,
         transport: Box::new(unit),
         frames: None,
+        type2_strip_frames: Vec::new(),
         curves: None,
         reserved: false,
         unread: None,
         medium_changes: 0,
+        activity_observer: None,
     };
     (session, scans)
 }
@@ -246,6 +248,127 @@ fn checking_film_after_a_failed_abort_closes_the_old_pass_first() {
     assert!(session.unread.is_some());
     assert!(block_on(session.media_loaded()).unwrap());
     assert!(session.unread.is_none());
+}
+
+#[test]
+fn disables_the_unload_timer_without_changing_its_delay() {
+    use crate::protocol::{caps::other::ExecuteOps, data::Operation};
+
+    let mut session = ls5000();
+    session.caps.features.execute = ExecuteOps::of(&[Op::AutoUnloadTimer]);
+    let mut expected = [0xe1, 0xe0, 0xc1, 0, 0xe1, 0xe1].into_iter();
+    let mut setting = Operation {
+        first: 900,
+        second: 1,
+        ..Default::default()
+    };
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        assert_eq!(Some(cdb[0]), expected.next());
+        let transferred = match (cdb[0], data) {
+            (0xe1, Data::In(buf)) => {
+                assert_eq!(cdb, [0xe1, 0, 0xb4, 0, 0, 0, 0, 0, 9, 0]);
+                buf.copy_from_slice(&setting.to_bytes());
+                buf.len()
+            }
+            (0xe0, Data::Out(buf)) => {
+                assert_eq!(cdb, [0xe0, 0, 0xb4, 0, 0, 0, 0, 0, 9, 0]);
+                assert_eq!(
+                    Operation::from_bytes(buf).unwrap(),
+                    Operation {
+                        second: 0,
+                        ..setting
+                    }
+                );
+                buf.len()
+            }
+            (0xc1, Data::None) => {
+                setting.second = 0;
+                0
+            }
+            (0, Data::None) => 0,
+            _ => panic!("unexpected command {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+    assert!(block_on(session.disable_auto_unload()).unwrap());
+    assert!(block_on(session.disable_auto_unload()).unwrap());
+}
+
+#[test]
+fn setup_shading_follows_nikons_command_order_and_waits_for_completion() {
+    for (empty_before, empty_after) in [(false, false), (true, false), (true, true), (false, true)]
+    {
+        let mut session = ls5000();
+        session.caps.adapter = Some("6Strip".into());
+        session.caps.features.execute =
+            crate::protocol::caps::other::ExecuteOps::of(&[Op::SetupShading]);
+        session.frames = Some(FrameTable::Boundary(crate::protocol::data::Boundary {
+            frames: vec![],
+        }));
+        assert!(session.frames().is_some());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+            let count = counted.fetch_add(1, Ordering::Relaxed);
+            let (transferred, sense) = match (count, data) {
+                (0 | 3 | 4, Data::None) => {
+                    assert_eq!(cdb, &[0; 6]);
+                    let sense = match count {
+                        0 if empty_before => Some([0x3a, 0, 1]),
+                        3 => Some([4, 1, 2]), // Correction data measurement in progress.
+                        4 if empty_after => Some([0x3a, 0, 1]),
+                        _ => None,
+                    };
+                    (0, sense)
+                }
+                (1, Data::Out(bytes)) => {
+                    assert_eq!(cdb, &[0xE0, 0, 0xB0, 0, 0, 0, 0, 0, 9, 0]);
+                    assert_eq!(bytes, &[0; 9]);
+                    (bytes.len(), None)
+                }
+                (2, Data::None) => {
+                    assert_eq!(cdb, &[0xC1, 0, 0, 0, 0, 0]);
+                    (0, None)
+                }
+                _ => panic!("unexpected command {cdb:02X?}"),
+            };
+            Completion {
+                status: if sense.is_some() {
+                    Status::CheckCondition
+                } else {
+                    Status::Good
+                },
+                sense: sense.map(|[asc, ascq, tsc]| Sense {
+                    key: 2,
+                    asc,
+                    ascq,
+                    tsc: Some(tsc),
+                    ili: false,
+                    information: None,
+                    raw: Vec::new(),
+                }),
+                transferred,
+            }
+        }));
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.on_activity(move |activity| tx.send(activity).unwrap());
+        let result = block_on(session.setup_shading(Duration::from_secs(5)));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Some(Activity::MeasuringCorrection), None]
+        );
+        if !empty_before && empty_after {
+            assert!(matches!(result, Err(Error::Media(Intervention::NoMedium))));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert!(session.frames().is_none());
+    }
 }
 
 /// Before a multi-reading pass, the LS-50 asks for Averaging, Truncate, then

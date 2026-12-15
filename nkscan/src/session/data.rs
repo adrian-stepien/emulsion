@@ -8,7 +8,7 @@ use crate::{
         cdbs::{Execute, GetParameter, Read, Send, SendDiagnostic, SetParameter},
         curves::Curves,
         data::{self, BoundaryType2, FrameTable, PerfInformation},
-        sense::{self, Failure, Fault, Refusal},
+        sense::{Fault, Intervention, Refusal},
         window::Channel,
     },
     transport::{Data, Sense, Status},
@@ -138,6 +138,7 @@ impl Session {
             .ok_or_else(|| malformed(format!("Boundary was {} bytes", record.len())))?;
 
         self.frames = Some(FrameTable::Boundary(boundary.clone()));
+        self.type2_strip_frames.clear();
 
         Ok(boundary)
     }
@@ -161,6 +162,7 @@ impl Session {
             .ok_or_else(|| malformed(format!("BoundaryType2 was {} bytes", record.len())))?;
 
         self.frames = Some(FrameTable::BoundaryType2(boundary.clone()));
+        self.type2_strip_frames.clear();
 
         Ok(boundary)
     }
@@ -209,6 +211,7 @@ impl Session {
                 e => e,
             })?;
         self.frames = Some(FrameTable::Boundary(boundary.clone()));
+        self.type2_strip_frames.clear();
         Ok(())
     }
 
@@ -220,6 +223,7 @@ impl Session {
         let bytes = boundary.to_bytes()?;
         self.send_data(data::DataType::Boundary2, 0, &bytes).await?;
         self.frames = Some(FrameTable::BoundaryType2(boundary.clone()));
+        self.type2_strip_frames.clear();
         Ok(())
     }
 
@@ -278,6 +282,19 @@ impl Session {
             .ok_or_else(|| malformed(format!("WhiteBalanceExposure color {color} was empty")))?;
         debug!(color, exposure, "start-up exposure");
         Ok(exposure)
+    }
+
+    /// The three leak-volume words (data type 0x93), in millionths.
+    /// A value of 0xffff means the corresponding measurement is absent.
+    pub async fn leak_volume(&mut self) -> Result<[u16; 3], Error> {
+        let (_, values) = self.read_data(data::DataType::LeakVolume, 0).await?;
+        if let data::Values::Words(words) = values
+            && let [first, second, third] = words.as_slice()
+        {
+            Ok([*first, *second, *third])
+        } else {
+            Err(malformed("LeakVolume did not contain three words".into()))
+        }
     }
 
     /// What the unit remembers about the film and the images on it
@@ -344,6 +361,45 @@ impl Session {
             .ok_or_else(|| malformed(format!("Cooperation was {} bytes", record.len())))
     }
 
+    /// Measure the scanner's shading data on a prepared adapter.
+    ///
+    /// This sends the B0 operation used by Nikon Scan's Calibrate action. The
+    /// scanner handles temporarily moving film in the SA-21 and SA-30. Remove
+    /// any mounted slide or rewind an APS cartridge before calibrating.
+    pub async fn setup_shading(&mut self, timeout: Duration) -> Result<(), Error> {
+        self.execute(data::Op::SetupShading, data::Operation::default(), timeout)
+            .await
+    }
+
+    /// Keep loaded film from being ejected when the scanner is idle (LS-5000, B4h).
+    /// Returns false if the scanner does not offer an automatic unload timer.
+    pub async fn disable_auto_unload(&mut self) -> Result<bool, Error> {
+        let operation = data::Op::AutoUnloadTimer;
+        if !self.caps.features.execute.supports(operation) {
+            return Ok(false);
+        }
+        let current = self.get_parameter(operation).await?;
+        // Keep the configured delay, or use the documented default if it is unset.
+        let delay = if (60..=3600).contains(&current.first) {
+            current.first
+        } else {
+            600
+        };
+        let params = data::Operation {
+            first: delay,
+            ..Default::default()
+        };
+        if current != params {
+            self.execute(operation, params, PROBE_TIMEOUT).await?;
+            if self.get_parameter(operation).await? != params {
+                return Err(malformed(
+                    "the scanner did not confirm automatic unload is off".into(),
+                ));
+            }
+        }
+        Ok(true)
+    }
+
     /// Set the operation parameter, activate the operation, and confirm its
     /// termination
     ///
@@ -363,29 +419,39 @@ impl Session {
             });
         }
 
+        let shading_empty_adapter = if operation == data::Op::SetupShading {
+            // B0 can measure shading without film. Remember whether the adapter
+            // was already empty so removing film during calibration stays an error.
+            match self.test_unit_ready(timeout).await {
+                Ok(()) => false,
+                Err(Error::Media(Intervention::NoMedium)) => true,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let generation = self.medium_changes();
+
         let block = params.to_bytes();
         let cmd = SetParameter::new(operation.code(), block.len() as u32);
         self.run(&cmd.cdb(), Data::Out(&block), PROBE_TIMEOUT)
             .await?;
 
+        if operation == data::Op::SetupShading {
+            // Calibration can change both the film's position and the signal
+            // used for exposure and ICE. Get fresh measurements after it runs.
+            self.frames = None;
+            self.clear_film_records();
+        }
         debug!(?operation, ?params, "executing");
         self.run(&Execute.cdb(), Data::None, PROBE_TIMEOUT).await?;
 
-        // 2-8: a failed operation reports 02h-04h-02h and nothing else. The
-        // real cause is only readable once, so take it while it is there
         match self.test_unit_ready(timeout).await {
-            Err(Error::Device(fault))
-                if matches!(*fault, Fault::Reported(Failure::Mechanism, _)) =>
+            // The LS-5000 reports the empty adapter again once B0 has finished.
+            Err(Error::Media(Intervention::NoMedium))
+                if shading_empty_adapter && generation == self.medium_changes() =>
             {
-                match self.diagnose().await {
-                    // The wrapper says mechanical whatever the cause was;
-                    // `sense::diagnosed` is what actually reads it
-                    Ok(Some(sense)) => Err(Error::Device(Box::new(Fault::Reported(
-                        sense::diagnosed(&sense),
-                        Some(sense),
-                    )))),
-                    _ => Err(Error::Device(fault)),
-                }
+                Ok(())
             }
             other => other,
         }

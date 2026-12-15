@@ -37,10 +37,13 @@ use tracing::*;
 pub struct Session {
     caps: Capabilities,
     transport: Box<dyn Transport>,
+    activity_observer: Option<Box<dyn Fn(Option<Activity>) + Send + Sync>>,
     /// What a step of a window coordinate is currently worth
     divisor: u16,
     /// The frame table that windowing uses
     frames: Option<FrameTable>,
+    /// Optical windows whose starts differ from their Type 2 positioning records.
+    type2_strip_frames: Vec<Option<crate::protocol::data::Rect>>,
     /// CCD row response curves, read once in the preamble
     curves: Option<Arc<Curves>>,
     /// Whether we hold the unit, so [`Drop`] only releases what it took
@@ -101,6 +104,13 @@ pub(crate) fn malformed(what: String) -> Error {
 }
 
 impl Session {
+    /// Observe changes in the scanner's busy replies during normal commands.
+    /// A final `None` clears the message when the wait ends, including on error.
+    /// The callback runs on the calling thread and should return promptly.
+    pub fn on_activity(&mut self, observer: impl Fn(Option<Activity>) + Send + Sync + 'static) {
+        self.activity_observer = Some(Box::new(observer));
+    }
+
     /// Start a new scanning session
     ///
     /// Pins the measurement unit divisor to the unit's maximum resolution, so
@@ -126,9 +136,11 @@ impl Session {
             divisor,
             reserved: false,
             frames: None,
+            type2_strip_frames: Vec::new(),
             curves: None,
             unread: None,
             medium_changes: 0,
+            activity_observer: None,
         };
         // INQUIRY answers while the unit is still initializing, so probing says
         // nothing about readiness. Everything below is a real command, and a
@@ -329,6 +341,7 @@ impl Session {
         }
         // The next film can be a different film
         self.frames = None;
+        self.clear_film_records();
         match self
             .execute(Op::Unload, Operation::default(), MOVE_TIMEOUT)
             .await
@@ -362,7 +375,10 @@ impl Session {
             .execute(Op::Load, Operation::default(), MOVE_TIMEOUT)
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(()) => {
+                self.clear_film_records();
+                Ok(true)
+            }
             Err(Error::Media(Intervention::NothingToLoad)) => {
                 debug!("the adapter has nothing left to take in");
                 Ok(false)
@@ -430,8 +446,22 @@ impl Session {
     /// read once at open rather than again here. Dropping them left every pass
     /// after the first refresh decoding uncorrected
     pub async fn refresh(&mut self) -> Result<(), Error> {
-        self.caps = probe::capabilities(self.transport.as_mut()).await?;
+        let caps = probe::capabilities(self.transport.as_mut()).await?;
+        if caps.adapter != self.caps.adapter
+            || caps.holder != self.caps.holder
+            || caps.address.connected_adapter != self.caps.address.connected_adapter
+            || caps.address.holder_id != self.caps.address.holder_id
+            || caps.address.coordinate_base != self.caps.address.coordinate_base
+        {
+            self.frames = None;
+            self.clear_film_records();
+        }
+        self.caps = caps;
         Ok(())
+    }
+
+    fn clear_film_records(&mut self) {
+        self.type2_strip_frames.clear();
     }
 
     /// Simple readiness check
@@ -546,9 +576,16 @@ impl Session {
         let mut previous: Option<(Coop, CooperativeAction)> = None;
         for _ in 0..=MAX_COOPERATION {
             let payload = data.reborrow();
-            let (completion, coop) = self
-                .run_cooperative(cdb, payload, deadline, timeout)
-                .await?;
+            let mut reported = None;
+            let result = self
+                .run_cooperative(cdb, payload, deadline, timeout, &mut reported)
+                .await;
+            if reported.is_some()
+                && let Some(observer) = &self.activity_observer
+            {
+                observer(None);
+            }
+            let (completion, coop) = result?;
             let Some(coop) = coop else {
                 return Ok((completion, cooperations));
             };
@@ -601,10 +638,9 @@ impl Session {
         mut data: Data<'_>,
         deadline: Instant,
         budget: Duration,
+        reported: &mut Option<Activity>,
     ) -> Result<(Completion, Option<Coop>), Error> {
         let mut changes = 0usize;
-        // Polling repeats the same outcome, so only log the transitions
-        let mut reported: Option<Activity> = None;
 
         loop {
             let payload = data.reborrow();
@@ -639,6 +675,9 @@ impl Session {
                 Outcome::Working(activity) => {
                     if reported.replace(activity) != Some(activity) {
                         debug!(?activity, "waiting");
+                        if let Some(observer) = &self.activity_observer {
+                            observer(Some(activity));
+                        }
                     }
                     sleep(POLL_INTERVAL).await;
                 }
@@ -652,6 +691,9 @@ impl Session {
                     if change == Change::MediumChanged {
                         self.medium_changes += 1;
                         self.frames = None;
+                    }
+                    if matches!(change, Change::MediumChanged | Change::Reset) {
+                        self.clear_film_records();
                     }
                     self.refresh().await?;
                     changes += 1;

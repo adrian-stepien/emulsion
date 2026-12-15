@@ -123,7 +123,9 @@ impl DataType {
             ),
             Self::Shading => (
                 0x84,
-                (Some(2), Some(47352)),
+                // LS-5000 §2-11-4 and the READ header give 47,352 bytes.
+                // Each gain stores paired A/B samples and a separate single-line A table.
+                (Some(2), Some(3946 * 6)),
                 true,
                 Some(D::SHADING_READ),
                 Some(D::SHADING_WRITE),
@@ -729,6 +731,8 @@ pub enum Op {
     /// The same plus a channel
     ColorAutoFocus,
     SetupShading,
+    /// First value is the delay in seconds, second value turns the timer on or off.
+    AutoUnloadTimer,
     /// Moves the scan block in the AF direction, first value the position
     FocusMove,
     /// Ejects
@@ -749,6 +753,7 @@ impl Op {
             Self::AutoFocus => 0xA0,
             Self::ColorAutoFocus => 0xA1,
             Self::SetupShading => 0xB0,
+            Self::AutoUnloadTimer => 0xB4,
             Self::FocusMove => 0xC1,
             Self::Unload => 0xD0,
             Self::Load => 0xD1,
@@ -767,6 +772,7 @@ impl From<u8> for Op {
             0xA0 => Self::AutoFocus,
             0xA1 => Self::ColorAutoFocus,
             0xB0 => Self::SetupShading,
+            0xB4 => Self::AutoUnloadTimer,
             0xC1 => Self::FocusMove,
             0xD0 => Self::Unload,
             0xD1 => Self::Load,
