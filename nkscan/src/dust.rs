@@ -1,8 +1,13 @@
-//! Infrared dust removal based on the [openICE pipeline](https://github.com/a6o/openICE/blob/master/docs/pipeline.md).
+//! Infrared dust removal based on the [openICE pipeline](https://github.com/a6o/openICE/blob/master/docs/pipeline.md) and
+//! measurements from the original Nikon Scan engines.
 
 use crate::scan::profile::Film;
 use rayon::prelude::*;
 use std::sync::LazyLock;
+
+mod nikon;
+
+pub use nikon::{calibrate_ls5000, calibrate_nikon};
 
 // -----  constants
 
@@ -16,7 +21,7 @@ const NEGATIVE_LEAKAGE: f32 = 0.17;
 const M: f32 = 65535.0;
 
 /// The raw IR value above which film counts as "clear"
-const TAU: f32 = 8847.23;
+const TAU: f32 = 8_847.226;
 
 /// Maximum absolute dye leakage accepted during calibration.
 const SLOPE_LIMIT: f32 = 0.2;
@@ -50,7 +55,7 @@ pub enum Model {
     Ls9000,
     /// Kind 8
     Ls5000,
-    /// Kind 9
+    /// Kind 9, also used by the LS-5000 for 14-bit acquisitions.
     Ls50,
 }
 
@@ -71,11 +76,12 @@ impl From<crate::protocol::model::Model> for Model {
 
 /// Nikon Scan's two ICE settings
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Quality {
-    /// Detail boosted 1.25x, and no pixel comes out darker than it scanned
+    /// Detail boosted 1.25x, with a comparison to the input density
     #[default]
     Normal,
-    /// Detail at unity with both clamps off, so every pixel is rewritten
+    /// Detail at unity, with the input-density comparison controlled by calibration
     Fine,
 }
 
@@ -159,6 +165,52 @@ const TENT: [f32; 3] = [1.0, 2.0, 1.0];
 
 // ----- options
 
+/// Sample representation in the RGBI buffer passed to the Nikon engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SampleDepth {
+    /// Full-range u16, including 14-bit acquisitions expanded before cleaning.
+    #[default]
+    Bits16,
+    /// Right-aligned 14-bit words, with output in the same range.
+    Bits14,
+}
+
+impl SampleDepth {
+    fn max(self) -> u16 {
+        match self {
+            Self::Bits16 => u16::MAX,
+            Self::Bits14 => (1 << 14) - 1,
+        }
+    }
+
+    fn density_scale(self) -> f64 {
+        let bits = match self {
+            Self::Bits16 => 16.0,
+            Self::Bits14 => 14.0,
+        };
+        f64::from(self.max()) / bits
+    }
+
+    fn table(self) -> &'static [f32] {
+        match self {
+            Self::Bits16 => lut(),
+            Self::Bits14 => &LUT_14,
+        }
+    }
+
+    fn anchor(self, fraction: f32) -> f32 {
+        self.table()[(f32::from(self.max()) * fraction) as usize]
+    }
+}
+
+// Pad beyond 16383 with the maximum density, as Nikon clamps the LUT index.
+static LUT_14: LazyLock<Box<[f32]>> = LazyLock::new(|| {
+    let depth = SampleDepth::Bits14;
+    (0..=u16::MAX)
+        .map(|v| ((f64::from(v.min(depth.max())) + 1.0).log2() * depth.density_scale()) as f32)
+        .collect()
+});
+
 /// What to run the pipeline as
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -180,33 +232,73 @@ pub struct Params {
     /// Gate bias
     theta: f32,
     /// `IR_ref + b`
-    ramp_bias: f32,
+    ramp_bias: f64,
     /// `s`, the ramp's reciprocal slope
     ramp_s: f32,
     /// Dust floor
     phi: f32,
+    /// Distance to the rows and columns checked for opaque film
+    dust_probe_offset: usize,
     /// Dither band edges, in density
     eta: [f32; 2],
     /// IR-reference gain per channel
     gamma: [f32; 3],
     /// Soft-threshold coefficients
     a: [[(f32, f32); 3]; 3],
-    /// Detail-band gain
-    detail_gain: f32,
+    /// Detail gain from the coarsest band to the finest
+    detail_gain: [f32; 3],
+    /// Dither amplitude for the LS-5000 grain generator
+    grain_amplitude: [f32; 3],
     /// Clamp to `L_3`.
-    /// Off in Fine
+    /// Fine also uses this when the LS-5000 calibration measures strong dye leakage.
     clamp_l3: bool,
     /// Feed `w` the minimum of three horizontal gates instead
     min3: bool,
     /// Measure beta over the 5-point cross rather than the center
     cross_beta: bool,
+    /// Use the reconstructed Nikon stages.
+    nikon_engine: bool,
+    depth: SampleDepth,
+    /// Calibration installed on each input row when Nikon has no prescan.
+    lines: Vec<nikon::RowCalibration>,
 }
 
 impl Params {
     /// Resolve `opts` against what [`calibrate`] measured off the prescan
     pub fn new(opts: &Options, cal: &Calibration) -> Self {
+        Self::at_depth(opts, cal, SampleDepth::Bits16)
+    }
+
+    fn at_depth(opts: &Options, cal: &Calibration, depth: SampleDepth) -> Self {
+        let nikon_engine = matches!(opts.model, Model::Ls5000 | Model::Ls50);
+        Self::for_profile(opts, cal, nikon_engine, depth)
+    }
+
+    fn for_profile(
+        opts: &Options,
+        cal: &Calibration,
+        nikon_engine: bool,
+        depth: SampleDepth,
+    ) -> Self {
+        let depth = if nikon_engine {
+            depth
+        } else {
+            SampleDepth::Bits16
+        };
+        let max = f32::from(depth.max());
         let profile = &PROFILES[opts.model as usize];
-        Self {
+        let ramp = if nikon_engine {
+            depth.anchor(0.85) - max
+        } else {
+            profile.ramp
+        };
+        let anchor_density = depth.anchor(B_ANCHOR);
+        let ramp_bias = if nikon_engine {
+            f64::from(cal.ir_ref) + f64::from(anchor_density - max)
+        } else {
+            f64::from(cal.ir_ref + anchor_density - M)
+        };
+        let mut params = Self {
             c: cal.c,
             ir_ref: cal.ir_ref,
             // The gate is read against this frame's own clear film, `ir_ref`,
@@ -214,29 +306,44 @@ impl Params {
             // meters IR to the same 85% this crate does, and its bias is all
             // there is to add
             theta: profile.theta,
-            ramp_bias: cal.ir_ref + density(anchor(B_ANCHOR)) - M,
-            ramp_s: 1.0 / profile.ramp,
-            phi: density(anchor(PHI_ANCHOR)),
-            eta: profile.dither.map(|f| density(anchor(f))),
+            ramp_bias,
+            ramp_s: 1.0 / ramp,
+            phi: depth.anchor(PHI_ANCHOR),
+            dust_probe_offset: DARK_REACH,
+            eta: profile.dither.map(|f| depth.anchor(f)),
             gamma: profile.gamma,
             a: profile.a,
-            detail_gain: DETAIL_GAIN[opts.quality as usize],
-            clamp_l3: matches!(opts.quality, Quality::Normal),
+            detail_gain: [DETAIL_GAIN[opts.quality as usize]; 3],
+            grain_amplitude: ALPHA,
+            clamp_l3: matches!(opts.quality, Quality::Normal)
+                || (nikon_engine && f64::from(cal.c) > 0.075),
             min3: opts.dpi > MIN3_DPI,
             cross_beta: opts.dpi > profile.contrast_dpi,
+            nikon_engine,
+            depth,
+            lines: Vec::new(),
+        };
+        if nikon_engine {
+            nikon::set_resolution(&mut params, opts);
         }
+        params
+    }
+
+    /// The final input row's calibration stays installed during the output drain.
+    fn line(&self, row: usize) -> Option<&nikon::RowCalibration> {
+        self.lines.get(row.min(self.lines.len().saturating_sub(1)))
     }
 
     /// `w = clamp(1 + (IR_ref + b - g)s, w_floor, 1)`
     #[inline]
-    fn weight(&self, gate: f32) -> f32 {
-        (1.0 + (self.ramp_bias - gate) * self.ramp_s).clamp(W_FLOOR, 1.0)
+    fn weight(&self, gate: f32, ramp_bias: f64) -> f32 {
+        if self.nikon_engine {
+            let weight = (ramp_bias - f64::from(gate)) * f64::from(self.ramp_s) + 1.0;
+            weight.clamp(f64::from(W_FLOOR), 1.0) as f32
+        } else {
+            (1.0 + (self.ramp_bias as f32 - gate) * self.ramp_s).clamp(W_FLOOR, 1.0)
+        }
     }
-}
-
-/// `floor(fraction * M)`
-fn anchor(fraction: f32) -> u16 {
-    (M * fraction) as u16
 }
 
 // ----- density calculations
@@ -244,7 +351,8 @@ fn anchor(fraction: f32) -> u16 {
 /// `D(v) = M/16 * log2(v + 1)`
 #[inline]
 fn density(v: u16) -> f32 {
-    (f32::from(v) + 1.0).log2() * (M / 16.0)
+    // Nikon stores the result as f32 after the logarithm and scale.
+    ((f64::from(v) + 1.0).log2() * (f64::from(M) / 16.0)) as f32
 }
 
 /// `D` for every 16-bit sample as a 256 KB LUT
@@ -446,7 +554,7 @@ pub fn calibrate(prescan: &Prescan, film: Film) -> Option<Calibration> {
 // ----- Steps 3 to 9, one band of rows at a time, which fits in cache because no step reads more than a few rows away
 
 /// Rows one task cleans
-const BAND: usize = 32;
+const BAND: usize = 64;
 
 /// The columns a tile reads at most, so a band's working rows fit in L2
 const SPAN: usize = 256;
@@ -500,6 +608,8 @@ struct Frame<'a> {
     ir: &'a [u16],
     colors: [&'a [u16]; 3],
     rows: usize,
+    /// The first row written to the output.
+    first_row: usize,
     /// The columns the tile reads, its own and its halo
     cols: usize,
     /// The columns of the frame
@@ -514,7 +624,7 @@ impl Frame<'_> {
     /// The tile's columns of row `r` of `plane`
     #[inline(always)]
     fn row<'p>(&self, plane: &'p [u16], r: usize) -> &'p [u16] {
-        &plane[r * self.pitch + self.left..][..self.cols]
+        &plane[r.saturating_sub(self.first_row) * self.pitch + self.left..][..self.cols]
     }
 }
 
@@ -540,6 +650,7 @@ struct Levels {
 struct Rebuilt {
     at: Vec<u32>,
     rgb: Vec<[u16; 3]>,
+    density: Vec<[f64; 3]>,
 }
 
 /// One row of a tile at the widest tile's width, so a loop over it needs no bounds checks
@@ -609,41 +720,74 @@ fn gate_and_weigh(
     r0: usize,
     r1: usize,
 ) {
-    let (cols, lut) = (f.cols, lut());
+    let (cols, lut) = (f.cols, p.depth.table());
     // Densities add, so killing the dye is a subtraction, not a division
-    let (c, inv_c) = (p.c, 1.0 / (1.0 - p.c));
     g.resize(r1 - r0, PADDED_ZEROS);
     // A loop, not a closure, so it runs with the CPU features of its caller
     for (r, g) in (r0..r1).zip(g.iter_mut()) {
+        let line = p.line(r.saturating_sub(f.first_row));
+        let c = line.map_or(p.c, |line| line.dye.c);
+        let ir_ref = line.map_or(p.ir_ref, |line| line.dye.ir_ref);
+        let inv_c = 1.0 / (1.0 - c);
+        let leakage = f64::from(c);
+        let gain = 1.0 / (1.0 - leakage);
         let g = &mut g[REACH..][..cols];
         for ((g, &ir), &red) in g.iter_mut().zip(f.row(f.ir, r)).zip(f.row(f.colors[0], r)) {
-            *g = (lut[usize::from(ir)] - c * lut[usize::from(red)]) * inv_c - p.theta;
+            let (red, ir) = (lut[usize::from(red)], lut[usize::from(ir)]);
+            *g = match (p.nikon_engine, c == 1.0) {
+                (true, true) => ir_ref,
+                (true, false) => {
+                    ((f64::from(ir) - f64::from(red) * leakage) * gain - f64::from(p.theta)) as f32
+                }
+                (false, _) => (ir - c * red) * inv_c - p.theta,
+            };
         }
     }
     w.resize(g.len(), PADDED_ZEROS);
-    for (g, w) in g.iter().zip(w.iter_mut()) {
+    let bias_offset = p.ramp_bias - f64::from(p.ir_ref);
+    for (y, (g, w)) in (r0..r1).zip(g.iter().zip(w.iter_mut())) {
+        // The delayed gate is weighted after the next input row installs its calibration.
+        let bias = p
+            .line((y + 1).saturating_sub(f.first_row))
+            .map_or(p.ramp_bias, |line| f64::from(line.dye.ir_ref) + bias_offset);
         let (g, w) = (&g[REACH..][..cols], &mut w[REACH..][..cols]);
+        if y < f.first_row {
+            // The history starts with the first RGBI row. Weights stay zero
+            // until the first delayed gate is available.
+            let weight = if y + 1 == f.first_row {
+                p.weight(0.0, bias)
+            } else {
+                0.0
+            };
+            w.fill(weight);
+            continue;
+        }
         if !p.min3 {
             for (&g, w) in g.iter().zip(w) {
-                *w = p.weight(g);
+                *w = p.weight(g, bias);
             }
             continue;
         }
-        // The two edge columns repeat themselves, which leaves the interior as three flat slices
+        // The LS-5000 weights the first and last columns using just their own gate.
         let last = cols - 1;
         for x in [0, last] {
-            w[x] = p.weight(g[x.saturating_sub(1)].min(g[x]).min(g[(x + 1).min(last)]));
+            let gate = if p.nikon_engine {
+                g[x]
+            } else {
+                g[x.saturating_sub(1)].min(g[x]).min(g[(x + 1).min(last)])
+            };
+            w[x] = p.weight(gate, bias);
         }
         if cols >= 3 {
             let (lo, mid, hi) = (&g[..cols - 2], &g[1..last], &g[2..]);
             for (((&lo, &mid), &hi), w) in lo.iter().zip(mid).zip(hi).zip(&mut w[1..last]) {
-                *w = p.weight(lo.min(mid).min(hi));
+                *w = p.weight(lo.min(mid).min(hi), bias);
             }
         }
     }
 }
 
-/// Step 5: the pixels of rows `y0..y1` to rebuild, those not dark across 9 columns 4 rows away or 9 rows 4 columns away
+/// Step 5: mark rebuilds unless one of the four nine-sample probes is entirely dark
 #[inline(always)]
 fn decide(f: &Frame, p: &Params, s: &mut Scratch, r0: usize, y0: usize, y1: usize) {
     let (rows, cols) = (f.rows, f.cols);
@@ -689,7 +833,13 @@ fn decide(f: &Frame, p: &Params, s: &mut Scratch, r0: usize, y0: usize, y1: usiz
     let (own, n) = (f.own.clone(), f.own.len());
     mask.clear();
     for y in y0..y1 {
-        // The edge columns repeat for `DARK_REACH` columns, so the two sides of `x` are `x` and `x + 2 * DARK_REACH`
+        let line = p.line(y);
+        if line.is_some_and(|line| line.bypass) {
+            continue;
+        }
+        let clamp = line.map_or(p.clamp_l3, |line| line.clamp);
+        // The edge columns repeat for `DARK_REACH` columns, so a column's
+        // index in `sides` is shifted by that amount.
         let sides = &mut col_dark[..cols + 2 * DARK_REACH];
         sides.fill(1);
         for r in y.saturating_sub(DARK_REACH)..=(y + DARK_REACH).min(rows - 1) {
@@ -700,17 +850,23 @@ fn decide(f: &Frame, p: &Params, s: &mut Scratch, r0: usize, y0: usize, y1: usiz
         let (first, last) = (sides[DARK_REACH], sides[DARK_REACH + cols - 1]);
         sides[..DARK_REACH].fill(first);
         sides[DARK_REACH + cols..].fill(last);
-        let (left, right) = (
-            &sides[own.start..][..n],
-            &sides[own.start + 2 * DARK_REACH..][..n],
-        );
-        let above = &row_dark[local(y.saturating_sub(DARK_REACH))][own.clone()];
-        let below = &row_dark[local((y + DARK_REACH).min(rows - 1))][own.clone()];
+        let probe = p.dust_probe_offset;
+        let center = own.start + DARK_REACH;
+        let left = &sides[center - probe..][..n];
+        let right = &sides[center + probe..][..n];
+        let above = &row_dark[local(y.saturating_sub(probe))][own.clone()];
+        let below = &row_dark[local((y + probe).min(rows - 1))][own.clone()];
         let w = &inner(&w[y - r0])[own.clone()];
         let keep = &mut keep[..n];
+        let end_of_ready_columns = if f.first_row > 0 && y < 2 {
+            f.pitch.saturating_sub(probe)
+        } else {
+            f.pitch
+        };
         for x in 0..n {
             let clear = above[x] | below[x] | left[x] | right[x] == 0;
-            keep[x] = u8::from(clear & !(p.clamp_l3 & (w[x] >= 1.0)));
+            let ready = f.left + own.start + x < end_of_ready_columns;
+            keep[x] = u8::from(ready & clear & !(clamp & (w[x] >= 1.0)));
         }
         // 64 columns to a word, so a run of unkept ones costs one test
         let base = (y * f.pitch + f.left + own.start) as u32;
@@ -729,8 +885,8 @@ fn decide(f: &Frame, p: &Params, s: &mut Scratch, r0: usize, y0: usize, y1: usiz
 
 /// The quantities of input row `r` into its ring slot, `[quantity]`, then its densities, `[channel]`
 #[inline(always)]
-fn row_quantities(f: &Frame, local: &Local, slot: &mut [Padded], r: usize) {
-    let (cols, lut) = (f.cols, lut());
+fn row_quantities(f: &Frame, p: &Params, local: &Local, slot: &mut [Padded], r: usize) {
+    let (cols, lut) = (f.cols, p.depth.table());
     let k = r - local.r0;
     let (quantities, densities) = slot[..SLOT_ROWS].split_at_mut(QUANTITIES);
     for (plane, density) in f.colors.iter().zip(densities.iter_mut()) {
@@ -786,16 +942,37 @@ fn octagon_across(spans: &[(i32, i32, i32)], wide: &[Padded; REACH], out: &mut R
     }
 }
 
+/// The rows centred on `y` that a filter can read from the ring.
+#[inline(always)]
+fn ring_window<'a>(
+    ring: &'a [Padded],
+    rows: &std::ops::Range<usize>,
+    y: usize,
+    quantity: usize,
+    repeat_last: bool,
+) -> [&'a Padded; RING] {
+    std::array::from_fn(|i| {
+        if let Some(r) = (y + i).checked_sub(REACH).filter(|r| rows.contains(r)) {
+            &ring[(r % RING) * SLOT_ROWS + quantity]
+        } else if repeat_last && y + i >= rows.end + REACH {
+            &ring[((rows.end - 1) % RING) * SLOT_ROWS + quantity]
+        } else {
+            &PADDED_ZEROS
+        }
+    })
+}
+
 /// The level sums of row `y`, `[level][quantity]`. All levels sum down together, so each ring row is read once
 #[inline(always)]
-fn level_sums(ring: &[Padded], down: &mut Down, out: &mut [Row], r0: usize, r1: usize, y: usize) {
+fn level_sums(
+    ring: &[Padded],
+    down: &mut Down,
+    out: &mut [Row],
+    rows: std::ops::Range<usize>,
+    y: usize,
+) {
     for qty in 0..QUANTITIES {
-        let mut rows: [&Padded; RING] = [&PADDED_ZEROS; RING];
-        for (i, row) in rows.iter_mut().enumerate() {
-            if let Some(r) = (y + i).checked_sub(REACH).filter(|r| (r0..r1).contains(r)) {
-                *row = &ring[(r % RING) * SLOT_ROWS + qty];
-            }
-        }
+        let rows = ring_window(ring, &rows, y, qty, false);
         let Down { wide, tent } = down;
         let [box9, box5] = wide;
         for x in 0..PADDED {
@@ -826,19 +1003,34 @@ struct Down {
 
 /// The gate pyramid of a row of level sums and its gate `g`, `[level]`
 #[inline(always)]
-fn gate_pyramid(sums: &[Row], g: &Row, p: &mut [Edged], cols: usize) {
+fn gate_pyramid(
+    sums: &[Row],
+    g: &Row,
+    weight: &Row,
+    p: &mut [Edged],
+    cols: usize,
+    empty: f32,
+    nikon_engine: bool,
+) {
     for (level, p) in p[..=SUMMED].iter_mut().enumerate() {
         if level == SUMMED {
-            p[1..=SPAN].copy_from_slice(g);
+            for (out, (&gate, &weight)) in p[1..=SPAN].iter_mut().zip(g.iter().zip(weight)) {
+                *out = if weight > 0.0 { gate } else { empty };
+            }
         } else {
             let (w, wg) = (&sums[level * QUANTITIES], &sums[level * QUANTITIES + 1]);
             for x in 0..SPAN {
                 // Divided whether or not it is kept, so the loop needs no masked loads
-                let ratio = wg[x] / w[x];
-                p[x + 1] = if w[x] > 0.0 { ratio } else { 0.0 };
+                // The LS-5000 filter already divided the gate by its confidence.
+                let ratio = if nikon_engine { wg[x] } else { wg[x] / w[x] };
+                p[x + 1] = if w[x] > 0.0 { ratio } else { empty };
             }
         }
-        (p[0], p[cols + 1]) = (p[1], p[cols]);
+        (p[0], p[cols + 1]) = if nikon_engine {
+            (0.0, 0.0)
+        } else {
+            (p[1], p[cols])
+        };
     }
 }
 
@@ -865,7 +1057,7 @@ impl RowView<'_> {
 
     /// The four levels at `x`
     #[inline(always)]
-    fn levels(&self, x: usize) -> Levels {
+    fn levels<const NORMALIZED: bool>(&self, x: usize) -> Levels {
         let mut out = Levels {
             c: [0.0; 4],
             p: self.pyramid(1, x),
@@ -873,9 +1065,18 @@ impl RowView<'_> {
         };
         for level in 0..SUMMED {
             let w = self.sums[level][0][x];
+            if NORMALIZED {
+                out.c[level] = w;
+                for (ch, l) in out.l.iter_mut().enumerate() {
+                    l[level] = self.sums[level][2 + ch][x];
+                }
+                continue;
+            }
             let inv = if w > 0.0 { 1.0 / w } else { 0.0 };
             out.c[level] = w * (1.0 / KERNEL_TOTAL[level]);
-            out.p[level] = self.sums[level][1][x] * inv;
+            if w > 0.0 {
+                out.p[level] = self.sums[level][1][x] * inv;
+            }
             for (ch, l) in out.l.iter_mut().enumerate() {
                 l[level] = self.sums[level][2 + ch][x] * inv;
             }
@@ -913,14 +1114,12 @@ fn dither(x: f32, u: f32, channel: usize, eta: [f32; 2]) -> f32 {
     if inside { d } else { 0.0 }
 }
 
-/// The rebuilt densities at `x` before dither, with no branch so a row of it vectorizes
 #[inline(always)]
-fn rebuild_at<const CROSS: bool>(p: &Params, v: &RowView, x: usize) -> [f32; 3] {
-    let center = v.levels(x);
+fn band_range<const CROSS: bool>(center: [f32; 4], v: &RowView, x: usize) -> ([f32; 4], [f32; 4]) {
     let mut lo = [0.0f32; 4];
     let mut hi = [0.0f32; 4];
     for level in 1..=3 {
-        lo[level] = center.p[level] - center.p[level - 1];
+        lo[level] = center[level] - center[level - 1];
         hi[level] = lo[level];
     }
     // Left, right, above and below, by index, so the loop unrolls before it vectorizes
@@ -933,7 +1132,14 @@ fn rebuild_at<const CROSS: bool>(p: &Params, v: &RowView, x: usize) -> [f32; 3] 
             }
         }
     }
+    (lo, hi)
+}
 
+/// The rebuilt densities at `x` before dither, with no branch so a row of it vectorizes
+#[inline(always)]
+fn rebuild_at<const CROSS: bool>(p: &Params, v: &RowView, x: usize) -> [f32; 3] {
+    let center = v.levels::<false>(x);
+    let (lo, hi) = band_range::<CROSS>(center.p, v, x);
     let mut out = [0.0; 3];
     for (ch, out) in out.iter_mut().enumerate() {
         // the blurred base plus the light the 9x9 window lost
@@ -941,7 +1147,7 @@ fn rebuild_at<const CROSS: bool>(p: &Params, v: &RowView, x: usize) -> [f32; 3] 
 
         // Each detail band past the IR contrast, scaled by how much clean film the estimate used
         for level in 1..=3 {
-            let detail = (center.l[ch][level] - center.l[ch][level - 1]) * p.detail_gain;
+            let detail = (center.l[ch][level] - center.l[ch][level - 1]) * p.detail_gain[level - 1];
             let (a_hi, a_lo) = p.a[ch][level - 1];
             // A band entirely below zero swaps them, so the larger coefficient always scales the edge further from zero
             let (a_lo, a_hi) = if hi[level] < 0.0 {
@@ -965,7 +1171,6 @@ fn rebuild_at<const CROSS: bool>(p: &Params, v: &RowView, x: usize) -> [f32; 3] 
 }
 
 /// Rebuild row `y` into `dense` in vector lanes, then copy its masked pixels into `lanes`
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn rebuild_row(
     f: &Frame,
@@ -973,16 +1178,10 @@ fn rebuild_row(
     v: &RowView,
     dense: &mut [Row],
     lanes: &mut Lanes,
-    mask: &[u32],
-    next: &mut usize,
+    pixels: &[u32],
     y: usize,
 ) {
-    let cols = f.cols;
     let row = y * f.pitch + f.left;
-    let end = (row + cols) as u32;
-    if mask.get(*next).is_none_or(|&i| i >= end) {
-        return;
-    }
     let [red, green, blue] = dense.get_disjoint_mut([0, 1, 2]).expect("three channels");
     // A constant in each, so neither loop loads the neighbors it does not use
     if p.cross_beta {
@@ -996,22 +1195,12 @@ fn rebuild_row(
     }
 
     // The masked pixels into lanes, which the band finishes all at once
-    let start = *next;
-    while *next < mask.len() && mask[*next] < end {
-        *next += 1;
-    }
     let samples = [
         f.row(f.colors[0], y),
         f.row(f.colors[1], y),
         f.row(f.colors[2], y),
     ];
-    lanes.fill(
-        &mask[start..*next],
-        [red, green, blue],
-        v.density,
-        samples,
-        row,
-    );
+    lanes.fill(pixels, [red, green, blue], v.density, samples, row);
 }
 
 /// The lanes [`finish_lanes`] takes at once
@@ -1166,7 +1355,6 @@ fn finish_lanes<const CLAMP: bool>(
             keep[j] = !CLAMP | ((acc[0] > 0.0) & (acc[1] > 0.0) & (acc[2] > 0.0));
             let mut out = [0; 3];
             for (ch, (&acc, out)) in acc.iter().zip(&mut out).enumerate() {
-                // In Normal a rebuilt pixel never comes out darker than it scanned
                 let acc = if CLAMP { acc.max(scanned[ch][j]) } else { acc };
                 let s = from_density_scalar(acc);
                 *out = if CLAMP { s.max(sample[ch][j]) } else { s };
@@ -1226,6 +1414,10 @@ fn clean_band(f: &Frame, p: &Params, s: &mut Scratch, y0: usize, y1: usize) -> R
     if s.mask.is_empty() {
         return out;
     }
+    if p.nikon_engine {
+        out.at.reserve_exact(s.mask.len());
+        out.density.reserve_exact(s.mask.len());
+    }
 
     let Scratch {
         g,
@@ -1240,6 +1432,7 @@ fn clean_band(f: &Frame, p: &Params, s: &mut Scratch, y0: usize, y1: usize) -> R
         ..
     } = s;
     let local = Local { g, w, r0 };
+    let rows_in_ring = r0..r1;
     let (sums_len, pyramid_len) = (SUMMED * QUANTITIES, SUMMED + 1);
     ring.resize(RING * SLOT_ROWS, PADDED_ZEROS);
     let down = down.get_or_insert_with(|| {
@@ -1253,36 +1446,69 @@ fn clean_band(f: &Frame, p: &Params, s: &mut Scratch, y0: usize, y1: usize) -> R
     pyramids.resize(3 * pyramid_len, [0.0; SPAN + 2]);
     let (mut next, mut filled) = (0, r0);
     lanes.clear();
+    let start = (y0 * f.pitch) as u32;
 
     // Each row's sums and pyramid, then the row above it, which now has both neighbors
-    for yy in y0.saturating_sub(1)..=y1.min(rows - 1) {
-        while filled < r1.min(yy + REACH + 1) {
-            row_quantities(
-                f,
-                &local,
-                &mut ring[(filled % RING) * SLOT_ROWS..][..SLOT_ROWS],
-                filled,
+    for yy in y0.saturating_sub(1)..=y1 {
+        // Nikon still filters one more row to get the last output row's
+        // lower contrast neighbor. Its input window repeats the final scan row.
+        let has_pyramid = yy < rows || (p.nikon_engine && p.cross_beta);
+        if has_pyramid {
+            while filled < r1.min(yy + REACH + 1) {
+                row_quantities(
+                    f,
+                    p,
+                    &local,
+                    &mut ring[(filled % RING) * SLOT_ROWS..][..SLOT_ROWS],
+                    filled,
+                );
+                filled += 1;
+            }
+            let slot = &mut sums[(yy % 2) * sums_len..][..sums_len];
+            if f.first_row > 0 && yy == 0 {
+                slot.fill(ZEROS);
+            } else if p.nikon_engine {
+                nikon::normalized_sums(ring, slot, &rows_in_ring, yy, r1 == rows);
+            } else {
+                level_sums(ring, down, slot, rows_in_ring.clone(), yy);
+            }
+            let edge_row = yy.min(rows - 1);
+            gate_pyramid(
+                slot,
+                inner(&local.g[edge_row - r0]),
+                inner(&local.w[edge_row - r0]),
+                &mut pyramids[(yy % 3) * pyramid_len..][..pyramid_len],
+                cols,
+                if f.first_row > 0 && yy > 0 {
+                    p.ir_ref
+                } else {
+                    0.0
+                },
+                p.nikon_engine,
             );
-            filled += 1;
         }
-        let slot = &mut sums[(yy % 2) * sums_len..][..sums_len];
-        level_sums(ring, down, slot, r0, r1, yy);
-        gate_pyramid(
-            slot,
-            inner(&local.g[yy - r0]),
-            &mut pyramids[(yy % 3) * pyramid_len..][..pyramid_len],
-            cols,
-        );
         if let Some(y) = yy.checked_sub(1).filter(|y| (y0..y1).contains(y)) {
-            let view = row_view(&local, sums, pyramids, ring, y, true);
-            rebuild_row(f, p, &view, dense, lanes, mask, &mut next, y);
+            let row = (y * f.pitch + f.left) as u32;
+            let end = row + cols as u32;
+            let first = next;
+            while next < mask.len() && mask[next] < end {
+                next += 1;
+            }
+            let pixels = &mask[first..next];
+            if pixels.is_empty() {
+                continue;
+            }
+            let view = row_view(&local, sums, pyramids, ring, y, has_pyramid);
+            if p.nikon_engine {
+                let ir_ref = p.line(y).map_or(p.ir_ref, |line| line.dye.ir_ref);
+                nikon::rebuild_row(p, ir_ref, &view, pixels, row, start, &mut out);
+            } else {
+                rebuild_row(f, p, &view, dense, lanes, pixels, y);
+            }
         }
     }
-    // The frame's last row has no row below it
-    if y1 == rows {
-        let y = rows - 1;
-        let view = row_view(&local, sums, pyramids, ring, y, false);
-        rebuild_row(f, p, &view, dense, lanes, mask, &mut next, y);
+    if p.nikon_engine {
+        return out;
     }
     let count = lanes.i.len();
     // A constant in each, so neither loop loads what it does not use
@@ -1292,7 +1518,6 @@ fn clean_band(f: &Frame, p: &Params, s: &mut Scratch, y0: usize, y1: usize) -> R
         lanes.finish::<false>(p);
     }
     // Every pixel written, and the count moved only past the kept ones, so no branch
-    let start = (y0 * f.pitch) as u32;
     out.at.resize(count, 0);
     out.rgb.resize(count, [0; 3]);
     let mut kept = 0;
@@ -1351,11 +1576,13 @@ fn band_kernel() -> BandKernel {
     band_portable
 }
 
-/// Remove dust from a frame like magic, returning how many pixels it rebuilt
-///
-/// [`calibrate`] measures `cal`, separately so a caller can retry a failed
-/// measurement at a different scale, or hold one across a strip the way
-/// --lock-ae holds an exposure
+/// The LS-5000 engine also converts untouched 16-bit samples to density and
+/// back. Compare against this table to separate repairs from that rounding.
+pub fn ls5000_unrepaired_rgb16() -> &'static [u16; 1 << 16] {
+    nikon::round_trip(SampleDepth::Bits16)
+}
+
+/// Remove dust from one frame, starting a fresh grain sequence.
 pub fn clean(
     color: [&mut [u16]; 3],
     ir: &[u16],
@@ -1363,6 +1590,133 @@ pub fn clean(
     rows: usize,
     cols: usize,
     opts: &Options,
+) -> usize {
+    Cleaner::default().clean(color, ir, cal, rows, cols, opts)
+}
+
+/// Dust removal across a sequence of frames.
+pub struct Cleaner {
+    grain_seed: u32,
+    depth: SampleDepth,
+}
+
+impl Default for Cleaner {
+    fn default() -> Self {
+        Self::with_sample_depth(SampleDepth::Bits16)
+    }
+}
+
+impl Cleaner {
+    /// Set the buffer depth for the kind-8 and kind-9 engines. Use the same
+    /// depth for prescan calibration and the main scan.
+    pub fn with_sample_depth(depth: SampleDepth) -> Self {
+        Self {
+            grain_seed: nikon::INITIAL_SEED,
+            depth,
+        }
+    }
+
+    /// Clean one frame and retain the Nikon grain state for the next frame.
+    pub fn clean(
+        &mut self,
+        color: [&mut [u16]; 3],
+        ir: &[u16],
+        cal: &Calibration,
+        rows: usize,
+        cols: usize,
+        opts: &Options,
+    ) -> usize {
+        self.clean_capture(color, ir, cal, (rows, cols), None, opts)
+    }
+
+    /// Keep Fine's detail settings on uninverted colour negatives, but use the same
+    /// input-density check as Normal. Without it, a low prescan reference
+    /// can darken even clean film across the entire frame.
+    /// None preserves the original Nikon behaviour for direct engine calls.
+    pub(crate) fn clean_capture(
+        &mut self,
+        color: [&mut [u16]; 3],
+        ir: &[u16],
+        cal: &Calibration,
+        (rows, cols): (usize, usize),
+        film: Option<Film>,
+        opts: &Options,
+    ) -> usize {
+        let mut params = Params::at_depth(opts, cal, self.depth);
+        if film == Some(Film::Negative)
+            && opts.model == Model::Ls5000
+            && opts.quality == Quality::Fine
+        {
+            params.clamp_l3 = true;
+        }
+        clean_with_seed(color, ir, rows, cols, &params, Some(&mut self.grain_seed))
+    }
+
+    /// Use the LS-5000's calibration from the main scan when there is no prescan.
+    /// The input is post-LUT RGBI in the configured sample depth.
+    pub fn clean_ls5000_without_prescan(
+        &mut self,
+        color: [&mut [u16]; 3],
+        ir: &[u16],
+        (rows, cols): (usize, usize),
+        film: Film,
+        dpi: u32,
+        quality: Quality,
+    ) -> usize {
+        self.clean_without_prescan(
+            color,
+            ir,
+            (rows, cols),
+            film,
+            &Options {
+                model: Model::Ls5000,
+                quality,
+                dpi,
+            },
+        )
+        .unwrap_or(0)
+    }
+
+    /// Clean post-LUT RGBI using calibration from the main scan.
+    /// Returns `None` for the kind-7 profile, which requires [`Self::clean`].
+    pub fn clean_without_prescan(
+        &mut self,
+        color: [&mut [u16]; 3],
+        ir: &[u16],
+        (rows, cols): (usize, usize),
+        film: Film,
+        opts: &Options,
+    ) -> Option<usize> {
+        if opts.model == Model::Ls9000 {
+            return None;
+        }
+        if rows == 0 || cols == 0 {
+            return Some(0);
+        }
+        let lines = nikon::calibrate_rows(color[0], ir, cols, film, opts.quality, self.depth);
+        let Some(first) = lines.first() else {
+            return Some(0);
+        };
+        let mut params = Params::at_depth(opts, &first.dye, self.depth);
+        params.lines = lines;
+        Some(clean_with_seed(
+            color,
+            ir,
+            rows,
+            cols,
+            &params,
+            Some(&mut self.grain_seed),
+        ))
+    }
+}
+
+fn clean_with_seed(
+    color: [&mut [u16]; 3],
+    ir: &[u16],
+    rows: usize,
+    cols: usize,
+    p: &Params,
+    seed: Option<&mut u32>,
 ) -> usize {
     debug_assert!(
         color.iter().all(|c| c.len() == ir.len()),
@@ -1372,8 +1726,9 @@ pub fn clean(
     if rows == 0 || cols == 0 {
         return 0;
     }
-    let p = Params::new(opts, cal);
     let kernel = band_kernel();
+    let first_row = if p.nikon_engine { 6 } else { 0 };
+    let rows = rows + first_row;
 
     // Each tile rebuilds `step` columns and reads `SPAN`, a whole number of vectors with `COL_HALO` or more either side
     let tiles = cols.div_ceil(SPAN - 2 * COL_HALO);
@@ -1391,17 +1746,21 @@ pub fn clean(
                     ir,
                     colors,
                     rows,
+                    first_row,
                     cols: span,
                     pitch: cols,
                     left,
                     own: x0 - left..x1 - left,
                 };
                 // SAFETY: `band_kernel` picks a variant only when the CPU has its features
-                unsafe { kernel(&f, &p, s, y0, (y0 + BAND).min(rows)) }
+                unsafe { kernel(&f, p, s, y0, (y0 + BAND).min(rows)) }
             })
             .collect()
     };
 
+    if let Some(seed) = seed.filter(|_| p.nikon_engine) {
+        return nikon::write(color, p, &rebuilt, cols, tiles, first_row, seed);
+    }
     let count = rebuilt.iter().map(|b| b.at.len()).sum();
     let [red, green, blue] = color;
     let band = BAND * cols;
@@ -1424,130 +1783,4 @@ pub fn clean(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Without a clear 8x8 tile to measure it, the leakage is the one ICE keeps for the film
-    #[test]
-    fn every_profile_scales_the_far_edge_more() {
-        // The dead zone in `rebuild_at` adds its two sides, which is exact only if `a_hi >= a_lo`
-        for profile in &PROFILES {
-            for &(a_hi, a_lo) in profile.a.iter().flatten() {
-                assert!(a_hi >= a_lo && a_lo > 0.0, "{a_hi} {a_lo}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_unmeasured_leakage_is_the_film_default() {
-        let (rows, cols) = (16, 16);
-        // Clear and dense pixels alternate, so clear film exists but no tile is clear throughout
-        let ir: Vec<u16> = (0..rows * cols)
-            .map(|i| {
-                if (i / cols + i % cols) % 2 == 0 {
-                    50000
-                } else {
-                    1000
-                }
-            })
-            .collect();
-        let red = vec![30000; rows * cols];
-        let prescan = Prescan {
-            red: &red,
-            ir: &ir,
-            rows,
-            cols,
-        };
-
-        for (film, c) in [
-            (Film::Positive, 0.14),
-            (Film::Kodachrome, 0.14),
-            (Film::Negative, 0.17),
-            (Film::MonochromeNegative, 0.17),
-        ] {
-            let cal = calibrate(&prescan, film).expect("clear film");
-            assert_eq!(cal.c, c, "{film:?}");
-        }
-    }
-
-    /// A fixed noise in `[-0.5, 0.5)` per pixel and stream
-    fn noise(i: usize, stream: usize) -> f32 {
-        uniform(i, stream) - 0.5
-    }
-
-    /// Flat film with 1% noise and infrared metered to 85%, crossed by
-    /// scratches three columns wide that block `depths` of the light in every
-    /// channel. Answers how much of the lost red each scratch got back
-    fn recovered(depths: &[f32]) -> Vec<f64> {
-        const ROWS: usize = 200;
-        const PITCH: usize = 100;
-        let cols = PITCH * depths.len();
-        let depth = |x: usize| (x % PITCH >= 50 && x % PITCH < 53).then(|| depths[x / PITCH]);
-
-        let scene = [30_000.0, 20_000.0, 15_000.0];
-        let truth: [Vec<u16>; 3] = std::array::from_fn(|c| {
-            (0..ROWS * cols)
-                .map(|i| (scene[c] * (1.0 + 0.01 * noise(i, c))) as u16)
-                .collect()
-        });
-        let mut ir: Vec<u16> = (0..ROWS * cols)
-            .map(|i| (M * 0.85 * (1.0 + 0.01 * noise(i, 3))) as u16)
-            .collect();
-        let mut planes = truth.clone();
-        for i in 0..ROWS * cols {
-            if let Some(d) = depth(i % cols) {
-                for plane in &mut planes {
-                    plane[i] = (f32::from(plane[i]) * (1.0 - d)) as u16;
-                }
-                ir[i] = (f32::from(ir[i]) * (1.0 - d)) as u16;
-            }
-        }
-        let dirty = planes[0].clone();
-
-        let cal = calibrate(
-            &Prescan {
-                red: &planes[0],
-                ir: &ir,
-                rows: ROWS,
-                cols,
-            },
-            Film::Positive,
-        )
-        .expect("clear film");
-        let opts = Options {
-            model: Model::Ls5000,
-            quality: Quality::Normal,
-            dpi: 4000,
-        };
-        let [r, g, b] = &mut planes;
-        clean([r, g, b], &ir, &cal, ROWS, cols, &opts);
-
-        (0..depths.len())
-            .map(|n| {
-                let (mut lost, mut back) = (0.0, 0.0);
-                for y in 10..ROWS - 10 {
-                    for x in n * PITCH + 50..n * PITCH + 53 {
-                        let i = y * cols + x;
-                        lost += f64::from(truth[0][i]) - f64::from(dirty[i]);
-                        back += f64::from(planes[0][i]) - f64::from(dirty[i]);
-                    }
-                }
-                back / lost
-            })
-            .collect()
-    }
-
-    /// A scratch that takes 3% off the infrared is rebuilt, with the infrared
-    /// metered to 85% as the host meter does. Before, the gate moved with the
-    /// metering target and let through anything under about 17%
-    #[test]
-    fn shallow_scratches_are_rebuilt() {
-        let depths = [0.03, 0.05, 0.10, 0.30];
-        for (depth, back) in depths.into_iter().zip(recovered(&depths)) {
-            assert!(
-                back > 0.9,
-                "a {depth} scratch got {back:.2} of its light back"
-            );
-        }
-    }
-}
+mod tests;
