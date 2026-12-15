@@ -1,6 +1,7 @@
 //! Set channel exposures from prescan levels using Nikon Scan's metering rules.
 
 pub(crate) mod negative;
+pub mod slide;
 
 use crate::{
     error::Error,
@@ -47,8 +48,8 @@ pub(crate) enum Step {
 /// Nikon Scan's infrared target, 85% of full scale
 pub const INFRARED_TARGET: f32 = 0.85;
 
-/// Nikon Scan's maximum exposure, whatever the unit allows
-const MAX_EXPOSURE: u32 = 0x3ff_ffff;
+/// Nikon Scan's exposure ceiling. A lower scanner limit still takes precedence.
+pub const MAX_EXPOSURE: u32 = 0x03ff_ffff;
 
 /// Nikon Scan's film base density if the thumbnail gives none
 pub(crate) const DEFAULT_BASE_DENSITY: [f64; 3] = [0.316, 0.737, 0.886];
@@ -235,7 +236,7 @@ impl Metering {
     }
 
     /// Area used for metering, in prescan pixels.
-    fn crop(&self, caps: &Capabilities, window: &Window, image: &Image) -> Crop {
+    pub(crate) fn crop(&self, caps: &Capabilities, window: &Window, image: &Image) -> Crop {
         let ls40 = caps.address.x_axis.optical_dpi != 4000;
         let n = u32::from(prescan_divisor(caps));
         let device: Option<[u32; 4]> = match adapter_crop(caps, self.film) {
@@ -323,6 +324,19 @@ pub(crate) fn color(w: &Window) -> Option<usize> {
 /// `exposure` times `factor`, truncated as Nikon Scan does, up to [`MAX_EXPOSURE`]
 pub(crate) fn scale(exposure: u32, factor: f64) -> u32 {
     (f64::from(exposure) * factor).min(f64::from(MAX_EXPOSURE)) as u32
+}
+
+/// The LS-5000 Windows prescan's retry for a channel at or below half scale.
+pub(crate) fn boost_dim(exposure: u32, peak: u16) -> u32 {
+    if peak == 0 {
+        return 0;
+    }
+    // Keep Nikon's 0.9 as the exact binary fraction. Rounding its product
+    // through f64 before truncation can change the requested exposure by one.
+    const NINE_TENTHS: u128 = 8_106_479_329_266_893;
+    let numerator = u128::from(exposure) * 65535 * NINE_TENTHS;
+    let denominator = u128::from(peak) << 53;
+    ((numerator / denominator) as u32).min(MAX_EXPOSURE)
 }
 
 /// A sample of `bits` valid bits on Nikon Scan's 16-bit scale

@@ -116,7 +116,7 @@ fn ls5000() -> Session {
     session.caps.set_window.kind = ScanKind::IMAGE;
     session.caps.set_window.mode = ScanMode::NORMAL_QUALITY | ScanMode::MULTI_READING;
     session.caps.set_window.aic = AnalogControl::EXPOSURE_VALUE;
-    session.caps.set_window.exposure = (1..=0x03ff_ffff).into();
+    session.caps.set_window.exposure = (1..=crate::scan::meter::MAX_EXPOSURE).into();
     session
 }
 
