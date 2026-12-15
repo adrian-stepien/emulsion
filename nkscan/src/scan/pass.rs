@@ -12,8 +12,31 @@ use crate::{
         data::CooperativeAction,
         decode::{Image, Samples, filled_columns},
         image::Layout,
+        window::Channel,
     },
 };
+
+pub(crate) const RGB: [Channel; 3] = [Channel::Red, Channel::Green, Channel::Blue];
+
+pub(crate) fn rgb_indices(layout: &Layout, op: &'static str) -> Result<[usize; 3], Error> {
+    let ids: Vec<_> = layout.colors().collect();
+    let indices = RGB.map(|want| ids.iter().position(|&id| Channel::from(id) == want));
+    if let [Some(r), Some(g), Some(b)] = indices {
+        Ok([r, g, b])
+    } else {
+        Err(Error::Unsupported {
+            op,
+            reason: format!("needs a red, green and blue plane, this pass has {ids:?}"),
+        })
+    }
+}
+
+pub(crate) fn rgb_mut(colors: &mut [Vec<u16>], indices: [usize; 3]) -> [&mut [u16]; 3] {
+    colors
+        .get_disjoint_mut(indices)
+        .expect("three distinct color planes")
+        .map(Vec::as_mut_slice)
+}
 
 /// A finished scan pass
 ///
@@ -78,6 +101,32 @@ pub struct Progress {
     pub total: u64,
     /// Blocks the decoder has unscrambled
     pub blocks: usize,
+}
+
+/// A borrow of the image buffers while a pass is in progress.
+pub struct PartialPass<'a> {
+    pub(crate) layout: &'a Layout,
+    pub(crate) samples: &'a Samples,
+    pub(crate) columns: usize,
+    pub(crate) inversion: Option<&'a crate::scan::ls5000::NegativeInversion>,
+}
+
+impl<'a> PartialPass<'a> {
+    /// Resolution of the active pass in dots per inch.
+    pub fn dpi(&self) -> u32 {
+        self.layout.dpi
+    }
+
+    /// Colour-negative fit for this exposure, if the meter has one.
+    /// Apply only to a display copy of the linear samples.
+    pub fn negative_inversion(&self) -> Option<&'a crate::scan::ls5000::NegativeInversion> {
+        self.inversion
+    }
+
+    /// The decoded portion so far, with the final raster width in `Image::stride`.
+    pub fn image(&self) -> Result<Image<'a>, Error> {
+        Image::partial(self.layout, self.samples, self.columns)
+    }
 }
 
 /// Build a decoder for a scan pass, applying CCD correction only for multi-line

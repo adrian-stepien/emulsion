@@ -21,7 +21,7 @@ use tracing::*;
 /// The most times a line can be read, the count being half of 2-10 byte 40
 pub const MAX_SAMPLES: u8 = 16;
 
-/// Lines the three-line readout tiles in
+/// Number of feed lines in one complete multi-line block
 ///
 /// Stage positions tile against CCD rows in blocks of the line gap, so a window
 /// ending part-way through one cannot be unscrambled and the decoder refuses it.
@@ -118,11 +118,11 @@ pub struct Recipe {
     /// Which CCD rows the pass reads, 2-10 byte 44
     ///
     /// [`MULTILINE_SIMULTANEOUS`](ColorInterleaving::MULTILINE_SIMULTANEOUS)
-    /// takes the three color rows at once, so the stage travels a third as far.
-    /// The rows sit a line gap apart, so the host owes re-registration and the
-    /// row-response correction. Nikon Scan's "super fine" is
-    /// [`LINE_WITHOUT_DISTANCE`](ColorInterleaving::LINE_WITHOUT_DISTANCE), one
-    /// row at a time, which owes nothing and takes about three times as long
+    /// reads the available CCD rows together. The decoder uses the scanner's
+    /// row count and gap to order the samples and applies response curves
+    /// when available. The LS-5000 reads two adjacent lines in this mode.
+    /// Nikon Scan's "super fine" uses one row at a time
+    /// ([`LINE_WITHOUT_DISTANCE`](ColorInterleaving::LINE_WITHOUT_DISTANCE)).
     pub interleaving: ColorInterleaving,
     /// Add the infrared channel, which measures what is on the film rather than
     /// what is in it. Window 9, which neither spec admits exists
@@ -304,7 +304,7 @@ impl Recipe {
         framing::reachable(caps, extent)?;
         let size = (frame.right.saturating_sub(origin.0).min(x.boundary), extent);
 
-        // Below full resolution the three-line readout hands the sensor bar back
+        // Below full resolution a multi-line scan can return the sensor bar
         // at its native pitch, undivided, unless the pass is shaped the way a
         // preview is: averaging off in byte 41 and high speed in byte 43. The
         // stage axis divides either way, so the surplus is exactly the pitch: a

@@ -32,8 +32,7 @@ pub enum Focus {
 }
 
 impl Default for Focus {
-    /// The middle of the window. Nikon Scan focuses there and nowhere else,
-    /// and grain is what the unit measures, so the picture does not matter
+    /// Autofocus at the middle of the window unless the caller chooses a point.
     fn default() -> Self {
         Self::Auto {
             at: (0.5, 0.5),

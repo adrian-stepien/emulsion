@@ -288,8 +288,7 @@ pub(crate) fn windows(caps: &Capabilities) -> Result<Vec<Window>, Error> {
         reason,
     };
 
-    // Line ordering owes the host nothing, where the three-line mode owes it
-    // registration. Take it when offered rather than assuming it is
+    // Thumbnails use single-line ordering and need no CCD row registration.
     let offered = caps.set_window.interleaving;
     if !offered.contains(ColorInterleaving::LINE_WITHOUT_DISTANCE) {
         return Err(unsupported(format!(

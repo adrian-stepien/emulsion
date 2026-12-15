@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 mod nikon;
 
+pub(crate) use nikon::calibrate_with_fallback;
 pub use nikon::{calibrate_ls5000, calibrate_nikon};
 
 // -----  constants
@@ -1708,6 +1709,19 @@ impl Cleaner {
             Some(&mut self.grain_seed),
         ))
     }
+}
+
+// The previous-generation scanners still use approximate profiles.
+pub(crate) fn clean_legacy(
+    color: [&mut [u16]; 3],
+    ir: &[u16],
+    cal: &Calibration,
+    rows: usize,
+    cols: usize,
+    opts: &Options,
+) -> usize {
+    let params = Params::for_profile(opts, cal, false, SampleDepth::Bits16);
+    clean_with_seed(color, ir, rows, cols, &params, None)
 }
 
 fn clean_with_seed(

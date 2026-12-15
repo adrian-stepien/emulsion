@@ -1,6 +1,11 @@
 //! Fit Nikon Scan's film response curves to a prescan to meter negatives.
 
-use crate::protocol::decode::Image;
+mod inversion;
+
+use super::{DEFAULT_BASE_DENSITY, MAX_EXPOSURE, Metering, boost_dim};
+use crate::{protocol::decode::Image, scan::analog_gain::exposure_word};
+pub(crate) use inversion::InversionFit;
+pub use inversion::NegativeInversion;
 
 /// A film's characteristic curve: 32 log exposures and the density of each channel at them
 pub(crate) struct Curve {
@@ -74,6 +79,97 @@ impl Crop {
             y: (0, image.cols - 1),
         }
     }
+
+    fn indices(self, image: &Image) -> impl Iterator<Item = usize> {
+        let rows = image.rows;
+        let stride = image.stride;
+        (self.y.0..=self.y.1)
+            .flat_map(move |y| (self.x.0..=self.x.1).map(move |x| (rows - 1 - x) * stride + y))
+    }
+}
+
+/// Result of the Windows LS-5000's 16-bit negative stage (0x601B).
+pub(crate) enum Decision {
+    Retry([u32; 3]),
+    Ready {
+        exposures: [u32; 4],
+        inversion: Box<InversionFit>,
+    },
+}
+
+pub(crate) struct Ls5000Meter {
+    base: [u32; 3],
+    metering: Metering,
+    ir_scale: Option<f64>,
+}
+
+impl Ls5000Meter {
+    // The LS-5000 allows up to three measurements before capture.
+    pub(crate) const PASSES: usize = 3;
+
+    pub(crate) fn new(base: [u32; 3], metering: Metering) -> Self {
+        Self {
+            base,
+            metering,
+            ir_scale: None,
+        }
+    }
+
+    pub(crate) fn measure(
+        &mut self,
+        image: &Image,
+        crop: Crop,
+        effective: [u32; 4],
+        pass: usize,
+    ) -> Option<Decision> {
+        // Keep the scale from the first pass and apply it to the final IR exposure.
+        let ir_scale = *self.ir_scale.get_or_insert_with(|| {
+            let peak = image.ir.iter().copied().max().unwrap_or_default();
+            55704.75 / f64::from(peak)
+        });
+        let [r, g, b, ir] = effective;
+        let current = [r, g, b];
+        if pass < Self::PASSES {
+            let mut peaks = [0; 3];
+            for i in crop.indices(image) {
+                for (peak, plane) in peaks.iter_mut().zip(&image.colors) {
+                    *peak = (*peak).max(plane[i]);
+                }
+            }
+            let mut retry = false;
+            let rgb = std::array::from_fn(|c| match peaks[c] {
+                0..=32767 if current[c] != MAX_EXPOSURE => {
+                    retry = true;
+                    boost_dim(current[c], peaks[c])
+                }
+                65535 => {
+                    retry = true;
+                    exposure_word(self.base[c], self.metering.clipped(c, pass))
+                }
+                // Nikon can send its last chunk's row count if a dim channel
+                // is already capped and a different channel requests a retry.
+                // Keep the capped channel's exposure independently of batching.
+                _ => current[c],
+            });
+            if retry {
+                return Some(Decision::Retry(rgb));
+            }
+        }
+
+        let inputs = Inputs {
+            base: self.base,
+            prescan: current,
+            base_density: self.metering.base_density.unwrap_or(DEFAULT_BASE_DENSITY),
+            curve: &COLOR_NEGATIVE,
+            percentile: 1.0,
+        };
+        let inversion = fit(image, crop, &inputs)?;
+        let [red, green, blue] = inversion.exposures;
+        Some(Decision::Ready {
+            exposures: [red, green, blue, exposure_word(ir, ir_scale)],
+            inversion: Box::new(inversion),
+        })
+    }
 }
 
 /// What `Process` reads besides the prescan
@@ -94,6 +190,10 @@ type Ends = [(f64, f64); 3];
 
 /// `CNegaAlgorithm::Process`: the scan exposures, or `None` if the prescan gives no data
 pub(crate) fn exposures(image: &Image, crop: Crop, i: &Inputs) -> Option<[u32; 3]> {
+    Some(fit(image, crop, i)?.exposures)
+}
+
+fn fit(image: &Image, crop: Crop, i: &Inputs) -> Option<InversionFit> {
     let scale: [f64; 3] = std::array::from_fn(|c| f64::from(i.base[c]) / f64::from(i.prescan[c]));
     let (all, neutral) = end_points(image, crop, i, scale)?;
 
@@ -147,16 +247,13 @@ pub(crate) fn exposures(image: &Image, crop: Crop, i: &Inputs) -> Option<[u32; 3
     let mut shadow = (0..3)
         .map(|c| at(c, shadow_d[c].min(curve[c][31])))
         .fold(f64::MIN, f64::max);
-    let mut highlight = (0..3)
-        .map(|c| at(c, highlight_d[c].max(curve[c][0])))
-        .fold(f64::MAX, f64::min);
+    let highlights: [f64; 3] = std::array::from_fn(|c| at(c, highlight_d[c].max(curve[c][0])));
+    let mut highlight = highlights.into_iter().fold(f64::MAX, f64::min);
 
     // The distance of the highlights from clipping
-    let weight = (0..3)
-        .map(|c| 10f64.powf(-(range[c].1 + 0.23) * 4.0).min(1.0))
-        .fold(f64::MIN, f64::max)
-        .min(1.0);
-    expand_exposure(
+    let weights = range.map(|(_, hi)| 10f64.powf(-(hi + 0.23) * 4.0).min(1.0));
+    let weight = weights.into_iter().fold(f64::MIN, f64::max);
+    let reach = expand_exposure(
         weight,
         highlight_over,
         shadow_over,
@@ -164,11 +261,20 @@ pub(crate) fn exposures(image: &Image, crop: Crop, i: &Inputs) -> Option<[u32; 3
         &mut highlight,
     );
 
-    // A density per channel, and the exposure for it
-    Some(std::array::from_fn(|c| {
-        let d = interpolate(&shifted[c], &curve[c], highlight);
-        (f64::from(i.base[c]) * 10f64.powf(d)) as u32
-    }))
+    let highlight_density = std::array::from_fn(|c| interpolate(&shifted[c], &curve[c], highlight));
+    let exposures =
+        std::array::from_fn(|c| (f64::from(i.base[c]) * 10f64.powf(highlight_density[c])) as u32);
+    Some(InversionFit {
+        exposures,
+        density: curve,
+        log_exposure: shifted,
+        highlight_density,
+        highlights,
+        weights,
+        highlight,
+        shadow,
+        reach,
+    })
 }
 
 /// Measure channel limits across the crop and across its neutral pixels.
@@ -190,22 +296,19 @@ fn end_points(image: &Image, crop: Crop, i: &Inputs, scale: [f64; 3]) -> Option<
     let mut gray_n = [0u32; 3];
     let mut off = [0u32; 3];
     let pixels = (crop.x.1 - crop.x.0 + 1) * (crop.y.1 - crop.y.0 + 1);
-    for y in crop.y.0..=crop.y.1 {
-        for x in crop.x.0..=crop.x.1 {
-            let at = (image.rows - 1 - x) * image.stride + y;
-            let v = [0, 1, 2].map(|c| widen(image.colors[c][at]));
-            let [r, g, b] = std::array::from_fn(|c| v[c] as f64 * scale[c]);
-            let rg = neutral(r / (mask[0] * g));
-            let rb = neutral(r / (mask[1] * b));
-            let gb = neutral(g / (mask[2] * b));
-            for (c, near) in [rg || rb, rg || gb, rb || gb].into_iter().enumerate() {
-                all[v[c]][c] += 1;
-                if near || f64::from(off[c]) / pixels as f64 >= 0.9 {
-                    gray[v[c]][c] += 1;
-                    gray_n[c] += 1;
-                } else {
-                    off[c] += 1;
-                }
+    for at in crop.indices(image) {
+        let v = [0, 1, 2].map(|c| widen(image.colors[c][at]));
+        let [r, g, b] = std::array::from_fn(|c| v[c] as f64 * scale[c]);
+        let rg = neutral(r / (mask[0] * g));
+        let rb = neutral(r / (mask[1] * b));
+        let gb = neutral(g / (mask[2] * b));
+        for (c, near) in [rg || rb, rg || gb, rb || gb].into_iter().enumerate() {
+            all[v[c]][c] += 1;
+            if near || f64::from(off[c]) / pixels as f64 >= 0.9 {
+                gray[v[c]][c] += 1;
+                gray_n[c] += 1;
+            } else {
+                off[c] += 1;
             }
         }
     }
@@ -254,7 +357,7 @@ fn expand_exposure(
     shadow_over: f64,
     shadow: &mut f64,
     highlight: &mut f64,
-) {
+) -> f64 {
     let was = *shadow;
     if *shadow - *highlight < 0.6 {
         *highlight -= (1.0 - weight) * (0.6 - (*shadow - *highlight));
@@ -273,6 +376,7 @@ fn expand_exposure(
     if shadow_over < 1.2 {
         *shadow += (1.2 - shadow_over) * (span / reach);
     }
+    reach
 }
 
 /// Interpolate between neighboring points on the film curve.
@@ -284,4 +388,139 @@ fn interpolate(xs: &[f64; 32], ys: &[f64; 32], x: f64) -> f64 {
         return ys[i - 1];
     }
     (x - xs[i - 1]) * (ys[i] - ys[i - 1]) / (xs[i] - xs[i - 1]) + ys[i - 1]
+}
+
+#[cfg(test)]
+mod ls5000_tests {
+    use super::*;
+    use crate::scan::profile::Film;
+
+    fn fingerprints(inversion: &InversionFit) -> [u64; 3] {
+        inversion.inversion().tables().map(|table| {
+            table
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                })
+        })
+    }
+
+    #[test]
+    fn windows_color_negative_prescan_fits_and_retries() {
+        // Reference exposures from Nikon Scan 4.0.3 on the LS-5000.
+        // Reproduced with analysis/check_negative_meter.py against the original code.
+        let metering = Metering::new(Film::Negative);
+        let base = [21000, 29000, 34500];
+        let acquired = [34851, 115451, 185276, 39600];
+        let crop = Crop {
+            x: (1, 46),
+            y: (1, 34),
+        };
+        let mut planes = [const { Vec::new() }; 4];
+        for x in (0..48).rev() {
+            for y in 0..36 {
+                planes[0].push(34000 + (701 * x + 117 * y) % 26000);
+                planes[1].push(37500 + (650 * x + 209 * y) % 24000);
+                planes[2].push(37100 + (717 * x + 318 * y) % 24000);
+                planes[3].push(44500 + (777 * x + 392 * y) % 19000);
+            }
+        }
+        let image = Image {
+            colors: planes[..3].iter().map(Vec::as_slice).collect(),
+            ir: &planes[3],
+            rows: 48,
+            cols: 36,
+            stride: 36,
+            bits: 16,
+        };
+        let mut meter = Ls5000Meter::new(base, metering);
+        let Some(Decision::Ready {
+            exposures: rgb_ir,
+            inversion,
+        }) = meter.measure(&image, crop, acquired, 1)
+        else {
+            panic!("Nikon fits these samples without another exposure");
+        };
+        assert_eq!(rgb_ir, [38102, 123063, 198792, 34844]);
+        assert_eq!(
+            fingerprints(&inversion),
+            [
+                0xb8e5_031c_7a6f_2855,
+                0x1104_e765_5bc5_a139,
+                0x33d0_f7a1_a555_a957
+            ]
+        );
+
+        let dense = std::array::from_fn::<_, 3, _>(|c| {
+            planes[c]
+                .iter()
+                .map(|value| value / [2, 3, 2][c])
+                .collect::<Vec<_>>()
+        });
+        let dense = Image {
+            colors: dense.iter().map(Vec::as_slice).collect(),
+            ..image
+        };
+        let Some(Decision::Ready { inversion, .. }) = meter.measure(&dense, crop, acquired, 3)
+        else {
+            panic!("The final prescan could not meter the dense frame");
+        };
+        assert_eq!(inversion.exposures, [68364, 278717, 295198]);
+        assert_eq!(
+            fingerprints(&inversion),
+            [
+                0x6873_d6a4_0122_a2af,
+                0xbb45_6559_a196_ff8d,
+                0xdef7_02de_da80_84b5
+            ]
+        );
+
+        let mut meter = Ls5000Meter::new(base, metering);
+        for (i, green) in [82535, 41365].into_iter().enumerate() {
+            let retry = Image {
+                colors: vec![&[20000, 65535], &[65535, 65535], &[60000, 65535]],
+                ir: &[17000, 55000 + (i as u16) * 5000],
+                rows: 2,
+                cols: 1,
+                stride: 1,
+                bits: 16,
+            };
+            let only_second_pixel = Crop {
+                x: (1, 1),
+                y: (0, 0),
+            };
+            let Some(Decision::Retry(rgb)) =
+                meter.measure(&retry, only_second_pixel, acquired, i + 1)
+            else {
+                panic!("Nikon retries this exposure");
+            };
+            assert_eq!(rgb, [102778, green, acquired[2]]);
+        }
+
+        let clip = (47 - 6) * 36 + 8;
+        for plane in &mut planes {
+            plane[clip] = 65535;
+        }
+        let clipped = Image {
+            colors: planes[..3].iter().map(Vec::as_slice).collect(),
+            ir: &planes[3],
+            rows: 48,
+            cols: 36,
+            stride: 36,
+            bits: 16,
+        };
+        let Some(Decision::Ready {
+            exposures: rgb_ir, ..
+        }) = meter.measure(&clipped, crop, acquired, 3)
+        else {
+            panic!("Nikon does not ask for a fourth pass");
+        };
+        // The fitted curve reduces to the measured exposure when RGB clips.
+        // Truncating at this boundary can differ from x87 by one count.
+        for (actual, native) in rgb_ir[..3].iter().zip([34851, 115451, 185275]) {
+            assert!(actual.abs_diff(native) <= 1, "{rgb_ir:?}");
+        }
+        assert_eq!(rgb_ir[3], 40107);
+    }
 }

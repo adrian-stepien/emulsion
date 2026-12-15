@@ -7,10 +7,16 @@ use super::Session;
 use crate::time::Instant;
 use crate::{
     error::Error,
-    protocol::{decode::Samples, image::Layout, window::Window},
+    protocol::{
+        caps::set_window::{ColorInterleaving, ScanKind},
+        decode::{Decoder, Samples},
+        image::Layout,
+        model::Model,
+        window::Window,
+    },
     scan::{
         meter,
-        pass::{self, Pass, Progress},
+        pass::{self, PartialPass, Pass, Progress},
         profile::Film,
     },
     session::window::Started,
@@ -40,10 +46,8 @@ enum Chunk {
     Failed(Error),
 }
 
-/// The position in the stream at the end of the last chunk: the line, the
-/// reading of that line, and the offset into that reading
+/// The reading and byte offset at the end of the last chunk.
 struct TruncationState {
-    line: usize,
     reading: u32,
     offset_in_reading: usize,
 }
@@ -51,7 +55,6 @@ struct TruncationState {
 impl TruncationState {
     fn new() -> Self {
         Self {
-            line: 0,
             reading: 0,
             offset_in_reading: 0,
         }
@@ -64,10 +67,6 @@ fn strip_truncation(buf: &mut Vec<u8>, state: &mut TruncationState, layout: &Lay
     let rows = usize::from(layout.packed_rows);
 
     let readings = layout.readings();
-    let total_lines = layout.lines as usize;
-    let first_line = layout.truncated_lines_frame.0 as usize;
-    let last_line = total_lines - layout.truncated_lines_frame.1 as usize;
-
     let mut read = 0;
     let mut write = 0;
 
@@ -80,28 +79,16 @@ fn strip_truncation(buf: &mut Vec<u8>, state: &mut TruncationState, layout: &Lay
         let remaining_in_reading = reading_bytes.saturating_sub(state.offset_in_reading);
         let n = remaining_in_reading.min(buf.len() - read);
 
-        let line = state.line;
-
-        // Is this line part of the actual image?
-        if line >= first_line && line < last_line {
-            let reading_start = state.offset_in_reading;
-            let reading_end = state.offset_in_reading + n;
-
-            // Keep only the intersection with:
-            //
-            //     [first_bytes, reading_bytes - last_bytes)
-            //
-            let keep_start = reading_start.max(first_bytes);
-            let keep_end = reading_end.min(reading_bytes.saturating_sub(last_bytes));
-
-            if keep_start < keep_end {
-                let src_start = read + (keep_start - reading_start);
-                let src_end = read + (keep_end - reading_start);
-                let len = src_end - src_start;
-
-                buf.copy_within(src_start..src_end, write);
-                write += len;
-            }
+        // Strip byte padding here. Only the decoder can discard a single
+        // feed line from the interleaved samples of a packed CCD pair.
+        let reading_start = state.offset_in_reading;
+        let keep_start = reading_start.max(first_bytes);
+        let keep_end = (reading_start + n).min(reading_bytes.saturating_sub(last_bytes));
+        if keep_start < keep_end {
+            let src_start = read + (keep_start - reading_start);
+            let len = keep_end - keep_start;
+            buf.copy_within(src_start..src_start + len, write);
+            write += len;
         }
 
         read += n;
@@ -112,7 +99,6 @@ fn strip_truncation(buf: &mut Vec<u8>, state: &mut TruncationState, layout: &Lay
             state.reading += 1;
             if state.reading == readings {
                 state.reading = 0;
-                state.line += 1;
             }
         }
     }
@@ -180,7 +166,72 @@ impl Session {
         samples: &mut Samples,
         mut on: impl FnMut(Progress) -> ControlFlow<()>,
     ) -> Result<Pass, Error> {
-        let started = self.start_pass(windows, timeout).await?;
+        self.scan_pass_streaming(windows, timeout, samples, |progress, _| on(progress))
+            .await
+    }
+
+    // The SA-21 can silently round an odd start when a pair fits whole
+    // USB packets (e.g. 1024 pixels of 16-bit RGBI). Ask for whole pairs
+    // inside the same film gate, then trim the two margins in the decoder.
+    // At the gate edge only the scanner can supply the extra samples.
+    pub(super) fn enclosing_pairs(&self, windows: &[Window]) -> Option<Vec<Window>> {
+        let w = windows.first()?;
+        if self.caps.identity.model() != Some(Model::Ls5000)
+            || !matches!(self.caps.adapter.as_deref(), Some("Strip" | "6Strip"))
+            || self.divisor != 4000
+            || w.resolution != (4000, 4000)
+            || w.bpp != 16
+            || w.scanning_kind != ScanKind::IMAGE
+            || w.color_interleaving != ColorInterleaving::MULTILINE_SIMULTANEOUS
+            || w.origin.1.is_multiple_of(2)
+            || !w.size.1.is_multiple_of(2)
+            || w.size.1 == 0
+            || windows
+                .iter()
+                .any(|v| v.origin != w.origin || v.size != w.size)
+        {
+            return None;
+        }
+        let y = &self.caps.address.y_axis;
+        let start = w.origin.1 - 1;
+        let end = w.origin.1.checked_add(w.size.1)?.checked_add(1)?;
+        let anchor = self
+            .frames_type2()?
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.top <= w.origin.1)?;
+        if start < anchor.top
+            || start < y.address_range.start
+            || end > y.address_range.last
+            || end - anchor.top > y.boundary
+        {
+            return None;
+        }
+        let mut paired = windows.to_vec();
+        for window in &mut paired {
+            window.origin.1 = start;
+            window.size.1 = end - start;
+        }
+        Some(paired)
+    }
+
+    pub(crate) async fn scan_pass_streaming(
+        &mut self,
+        windows: &[Window],
+        timeout: Duration,
+        samples: &mut Samples,
+        mut on: impl FnMut(Progress, PartialPass<'_>) -> ControlFlow<()>,
+    ) -> Result<Pass, Error> {
+        let paired = self.enclosing_pairs(windows);
+        let mut started = self
+            .start_pass(paired.as_deref().unwrap_or(windows), timeout)
+            .await?;
+        if paired.is_some() {
+            started.layout.lines -= 2;
+            started.layout.truncated_lines_frame.0 += 1;
+            started.layout.truncated_lines_frame.1 += 1;
+        }
         let layout = started.layout.clone();
 
         let total = layout.total_bytes();
@@ -204,7 +255,10 @@ impl Session {
 
         // Strips and decodes one chunk, and says how far the pass has got
         let mut bytes = 0u64;
-        let mut decode = |chunk: &mut Vec<u8>| -> Result<Progress, Error> {
+        let mut decode = |chunk: &mut Vec<u8>,
+                          decoder: &mut Decoder<'_>,
+                          samples: &mut Samples|
+         -> Result<Progress, Error> {
             bytes += chunk.len() as u64;
             strip_truncation(chunk, &mut truncation, &layout);
             let pushed = Instant::now();
@@ -216,6 +270,17 @@ impl Session {
                 total,
                 blocks: decoder.decoded(),
             })
+        };
+        let mut report = |progress, decoder: &Decoder<'_>, samples: &Samples| {
+            on(
+                progress,
+                PartialPass {
+                    layout: &layout,
+                    samples,
+                    columns: decoder.decoded_columns(),
+                    inversion: None,
+                },
+            )
         };
 
         // Natively a separate thread reads the unit, so the unit does not wait while a chunk decodes
@@ -244,9 +309,9 @@ impl Session {
                     Ok(Chunk::End) | Err(_) => return Ok(()),
                     Ok(Chunk::Failed(e)) => return Err(e),
                 };
-                let decoded = decode(&mut chunk);
+                let decoded = decode(&mut chunk, &mut decoder, samples);
                 let _ = empty_tx.send(chunk);
-                if on(decoded?).is_break() {
+                if report(decoded?, &decoder, samples).is_break() {
                     return Err(Error::Cancelled);
                 }
             }
@@ -269,7 +334,8 @@ impl Session {
                     Some(Err(e)) => return Err(e),
                     None => break,
                 }
-                if on(decode(&mut buf)?).is_break() {
+                let progress = decode(&mut buf, &mut decoder, samples)?;
+                if report(progress, &decoder, samples).is_break() {
                     return Err(Error::Cancelled);
                 }
             }
@@ -323,7 +389,17 @@ impl Session {
         &mut self,
         samples: &mut Samples,
         film: Film,
-        on: impl FnMut(Progress) -> ControlFlow<()>,
+        mut on: impl FnMut(Progress) -> ControlFlow<()>,
+    ) -> Result<Pass, Error> {
+        self.scan_thumbnail_streaming(samples, film, |progress, _| on(progress))
+            .await
+    }
+
+    pub(crate) async fn scan_thumbnail_streaming(
+        &mut self,
+        samples: &mut Samples,
+        film: Film,
+        on: impl FnMut(Progress, PartialPass<'_>) -> ControlFlow<()>,
     ) -> Result<Pass, Error> {
         if !crate::scan::thumbnail::available(self.capabilities()) {
             return Err(Error::Unsupported {
@@ -341,7 +417,7 @@ impl Session {
             }
         }
         debug!(?film, ?factors, "thumbnail exposure");
-        self.scan_pass_with(&windows, THUMBNAIL_TIMEOUT, samples, on)
+        self.scan_pass_streaming(&windows, THUMBNAIL_TIMEOUT, samples, on)
             .await
     }
 }
@@ -532,5 +608,64 @@ mod tests {
         strip_truncation(&mut buf, &mut TruncationState::new(), &l);
 
         assert_eq!(buf, (0..24).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn ls5000_keeps_the_requested_columns_when_the_window_starts_between_ccd_pairs() {
+        use crate::protocol::caps::set_window::ColorInterleaving;
+        // A bar two pixels high. Every sample identifies its feed position,
+        // sensor pixel and channel. Only the first reading includes infrared.
+        for (width, first, last) in [(4, 1, 1), (3, 1, 0), (3, 0, 1), (4, 0, 0)] {
+            let layout = Layout {
+                interleaving: ColorInterleaving::MULTILINE_SIMULTANEOUS,
+                ccd_lines: 2,
+                packed_rows: 2,
+                registration_gap: 1,
+                readings_per_line: 2,
+                truncated_bytes_line: (1, 2),
+                truncated_bytes_once: (0, 4),
+                truncated_lines_frame: (first, last),
+                ..Layout::single_line(2, width, vec![9, 1, 2, 3])
+            };
+            let mut data = Vec::new();
+            let sample = |x, p, c| (1000 * x + 100 * p + c) as u16;
+            for pair in (0..width + first + last).step_by(2) {
+                for r in 0..2 {
+                    let (head, tail) = layout.truncated_bytes(r);
+                    data.extend(vec![0xff; 2 * head as usize]);
+                    for c in 0..4 - r {
+                        for p in 0..2 {
+                            for x in [pair, pair + 1] {
+                                data.extend(sample(x, p, c).to_be_bytes());
+                            }
+                        }
+                    }
+                    data.extend(vec![0xff; 2 * tail as usize]);
+                }
+            }
+            assert_eq!(data.len() as u64, layout.total_bytes());
+            let mut decoder = pass::decoder(&layout, None).unwrap();
+            let mut samples = Samples::default();
+            samples.resize_for(&decoder);
+            let mut state = TruncationState::new();
+            let pair_bytes = 2 * layout.bytes_per_line() as usize;
+            for (i, chunk) in data.chunks(7).enumerate() {
+                let mut buf = chunk.to_vec();
+                strip_truncation(&mut buf, &mut state, &layout);
+                decoder.push(&buf, &mut samples).unwrap();
+                let received = ((i + 1) * 7).min(data.len());
+                let columns = (2 * (received / pair_bytes)).saturating_sub(first as usize);
+                assert_eq!(decoder.decoded_columns(), columns.min(width as usize));
+                assert_eq!(decoder.complete(), received == data.len());
+            }
+            let image = crate::protocol::decode::Image::new(&layout, &samples).unwrap();
+            assert_eq!(image.cols, width as usize);
+            for (c, plane) in image.colors.into_iter().chain([image.ir]).enumerate() {
+                for (i, &value) in plane.iter().enumerate() {
+                    let i = i as u32;
+                    assert_eq!(value, sample(first + i % width, 1 - i / width, c as u32));
+                }
+            }
+        }
     }
 }

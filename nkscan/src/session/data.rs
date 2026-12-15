@@ -7,7 +7,7 @@ use crate::{
         caps::other::DataTypes,
         cdbs::{Execute, GetParameter, Read, Send, SendDiagnostic, SetParameter},
         curves::Curves,
-        data::{self, BoundaryType2, FrameTable, PerfInformation},
+        data::{self, BoundaryType2, FrameTable, PerfInformation, Rect},
         sense::{Fault, Intervention, Refusal},
         window::Channel,
     },
@@ -177,6 +177,10 @@ impl Session {
             Some(FrameTable::BoundaryType2(boundary)) => Some(boundary),
             _ => None,
         }
+    }
+
+    pub(crate) fn type2_strip_frame(&self, index: usize) -> Option<Rect> {
+        self.type2_strip_frames.get(index).copied().flatten()
     }
 
     /// Tell the unit where each frame is

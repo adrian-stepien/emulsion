@@ -177,14 +177,17 @@ impl<'a> Image<'a> {
 /// The sensor bar is the image's vertical axis and reads out backwards. The
 /// stage advances one column per position and the CCD's rows sit `gap` columns
 /// apart, so `gap` stage positions fill a contiguous run of `gap * ccd_lines`
-/// columns: `[row 0 x gap][row 1 x gap][row 2 x gap]`. A single-line pass is
-/// the same readout with one CCD row, where `gap` is 1 and a block is one line
-/// of the feed, so there is only one ordering and nothing to dispatch on.
+/// columns. With a gap of one, the LS-5000 fills two adjacent columns per
+/// step in paired mode and one column per step in single-line mode.
 struct Transposed<'a> {
     /// Output rows, which is the sensor bar
     rows: usize,
-    /// Output columns, which is stage positions times CCD rows
+    /// Requested output columns, excluding any extra lines sent at the edges
     cols: usize,
+    /// First requested column in the unpacked stream (2-11-5-3)
+    first_col: usize,
+    /// Number of whole blocks on the wire, including edge padding
+    blocks: usize,
     /// CCD rows read at once
     ccd_lines: usize,
     /// Stage positions in one interleave block
@@ -299,11 +302,6 @@ impl Transposed<'_> {
         self.gap * self.stage * self.bytes_per_sample
     }
 
-    /// Blocks the layout promises
-    fn blocks(&self) -> usize {
-        self.cols / (self.gap * self.ccd_lines)
-    }
-
     /// Rows and columns of the image: sensor pixels down, feed positions across
     fn shape(&self) -> (usize, usize) {
         (self.rows, self.cols)
@@ -319,7 +317,14 @@ impl Transposed<'_> {
         for col in 0..self.gap * self.ccd_lines {
             // A block lays its stage positions out under each CCD row in turn
             let (position, line) = (col % self.gap, col / self.gap);
-            let x = first + col;
+            // An LS-5000 can return one unwanted line in a two-row
+            // reading. Keep its neighbour and the original CCD row index.
+            let Some(x) = (first + col).checked_sub(self.first_col) else {
+                continue;
+            };
+            if x >= self.cols {
+                break;
+            }
             let base = position * self.stage + line;
 
             for p in 0..self.rows {
@@ -386,10 +391,9 @@ impl<'a> Decoder<'a> {
     /// Both supported interleavings are the same readout: the sensor bar sits
     /// on the output's Y axis and reads out backwards, stage positions tile
     /// against CCD rows in blocks of the line gap, and each channel and
-    /// multi-sample repeat gets its own readout slot. The three-line mode reads
-    /// every CCD row at once; [`LINE_WITHOUT_DISTANCE`](ColorInterleaving::LINE_WITHOUT_DISTANCE)
-    /// is the same with one row, where the gap is 1 and a block is one line of
-    /// the feed.
+    /// multi-sample repeat gets its own readout slot.
+    /// [`LINE_WITHOUT_DISTANCE`](ColorInterleaving::LINE_WITHOUT_DISTANCE)
+    /// uses one row with a gap of one regardless of the CCD's row count.
     ///
     /// Whatever the line count, a feed position hands back `readouts()`
     /// exposures (2-11-5-2's reading count per line): the first reading's
@@ -416,17 +420,12 @@ impl<'a> Decoder<'a> {
             )));
         }
 
-        // 2-11-3-1 format 1 is the same readout with one CCD row: `gap` 1 and a
-        // block of one line of the feed, so repeats sit exactly where they do
-        // in the three-line readout
-
         let ccd_lines = if layout
             .interleaving
             .contains(ColorInterleaving::MULTILINE_SIMULTANEOUS)
         {
             usize::from(layout.ccd_lines).max(1)
         } else {
-            // A single line, whatever the unit advertises for the three-line mode
             1
         };
         let gap = match ccd_lines {
@@ -440,9 +439,16 @@ impl<'a> Decoder<'a> {
             )));
         }
         let strip = gap * ccd_lines;
-        if !cols.is_multiple_of(strip) {
+        let (first, last) = layout.truncated_lines_frame;
+        let wire_cols = layout
+            .lines
+            .checked_add(first)
+            .and_then(|n| n.checked_add(last))
+            .ok_or_else(|| bad("too many lines including edge padding".into()))?
+            as usize;
+        if !wire_cols.is_multiple_of(strip) {
             return Err(bad(format!(
-                "{cols} columns is not a whole number of {strip}-column blocks"
+                "{wire_cols} columns is not a whole number of {strip}-column blocks"
             )));
         }
         let readout = rows * ccd_lines;
@@ -456,6 +462,8 @@ impl<'a> Decoder<'a> {
         let ordering = Transposed {
             rows,
             cols,
+            first_col: first as usize,
+            blocks: wire_cols / strip,
             ccd_lines,
             gap,
             slots,
@@ -478,9 +486,8 @@ impl<'a> Decoder<'a> {
 
     /// Correct the CCD's rows against each other as the stream is unscrambled
     ///
-    /// Only the three-line mode has rows to correct. A single-line pass reads
-    /// every sample off one row, so there is no inter-line mismatch and a
-    /// correction would only distort it.
+    /// Both two-line and three-line passes can need row matching.
+    /// A single-line pass reads every sample from the same row.
     pub fn correcting(mut self, curves: &'a Curves) -> Self {
         if self.ordering.ccd_lines > 1 {
             self.ordering.curves = Some(curves);
@@ -508,9 +515,16 @@ impl<'a> Decoder<'a> {
         self.done
     }
 
+    pub(crate) fn decoded_columns(&self) -> usize {
+        let o = &self.ordering;
+        (self.done * o.gap * o.ccd_lines)
+            .saturating_sub(o.first_col)
+            .min(o.cols)
+    }
+
     /// Whether every block the layout promised arrived
     pub fn complete(&self) -> bool {
-        self.done == self.ordering.blocks()
+        self.done == self.ordering.blocks
     }
 
     /// Feed the next chunk, writing whatever blocks it completes into `samples`
@@ -584,7 +598,7 @@ impl<'a> Decoder<'a> {
 
     /// Emit one block, unless the layout has already had every block it wanted
     fn take(&mut self, block: &[u8], colors_out: &mut [&mut [u16]], ir_out: &mut [u16]) {
-        if self.done >= self.ordering.blocks() {
+        if self.done >= self.ordering.blocks {
             return;
         }
         self.ordering.emit(self.done, block, colors_out, ir_out);
@@ -648,19 +662,18 @@ mod tests {
         }
     }
 
-    /// A single-line pass is the three-line readout with one CCD row, so the
-    /// same wire bytes come out the same image whichever interleaving names them
+    /// With one active CCD row, both interleavings decode the same bytes.
     #[test]
-    fn single_line_and_three_line_read_one_geometry() {
+    fn both_interleavings_agree_with_one_ccd_row() {
         let single = layout(4, 3, vec![1, 2, 3]);
-        let mut three = single.clone();
-        three.interleaving = ColorInterleaving::MULTILINE_SIMULTANEOUS;
-        three.ccd_lines = 1;
-        three.registration_gap = 0;
+        let mut simultaneous = single.clone();
+        simultaneous.interleaving = ColorInterleaving::MULTILINE_SIMULTANEOUS;
+        simultaneous.ccd_lines = 1;
+        simultaneous.registration_gap = 0;
 
         let raw = stream(4, 3, 3);
         let (mut a, mut a_samples) = buffers(&single);
-        let (mut b, mut b_samples) = buffers(&three);
+        let (mut b, mut b_samples) = buffers(&simultaneous);
         a.push(&raw, &mut a_samples).unwrap();
         b.push(&raw, &mut b_samples).unwrap();
 

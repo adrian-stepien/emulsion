@@ -15,6 +15,7 @@ pub mod window;
 
 use crate::time::{Instant, sleep};
 use crate::{
+    dust::Cleaner,
     error::Error,
     protocol::{
         caps::{Capabilities, frames::Frames},
@@ -28,6 +29,7 @@ use crate::{
             self, Activity, Change, Coop, Failure, Fault, Intervention, Outcome, Refusal, interpret,
         },
     },
+    scan::ls5000::{IceCalibrations, NegativeFits},
     transport::{self, Completion, Data, Transport},
 };
 use std::sync::Arc;
@@ -52,6 +54,12 @@ pub struct Session {
     unread: Option<image::Unread>,
     /// The number of `28h-00h` unit attentions this session received
     medium_changes: u32,
+    /// Grain state for successive images cleaned in this session.
+    pub(crate) cleaner: Cleaner,
+    /// LS-5000 negative metering records for the currently loaded film.
+    pub(crate) negative_fits: NegativeFits,
+    /// LS-5000 phase-2 results for the currently loaded film.
+    pub(crate) ice_calibrations: IceCalibrations,
 }
 
 /// What a command that asks the unit something, rather than moves anything,
@@ -141,6 +149,9 @@ impl Session {
             unread: None,
             medium_changes: 0,
             activity_observer: None,
+            cleaner: Cleaner::default(),
+            negative_fits: NegativeFits::default(),
+            ice_calibrations: IceCalibrations::default(),
         };
         // INQUIRY answers while the unit is still initializing, so probing says
         // nothing about readiness. Everything below is a real command, and a
@@ -462,6 +473,8 @@ impl Session {
 
     fn clear_film_records(&mut self) {
         self.type2_strip_frames.clear();
+        self.negative_fits.clear();
+        self.ice_calibrations.clear();
     }
 
     /// Simple readiness check

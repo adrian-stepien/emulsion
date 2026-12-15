@@ -97,6 +97,9 @@ fn asking(mut next: impl FnMut() -> Option<u8> + Send + 'static) -> (Session, Ar
         unread: None,
         medium_changes: 0,
         activity_observer: None,
+        cleaner: Cleaner::default(),
+        negative_fits: NegativeFits::default(),
+        ice_calibrations: IceCalibrations::default(),
     };
     (session, scans)
 }
@@ -248,6 +251,814 @@ fn checking_film_after_a_failed_abort_closes_the_old_pass_first() {
     assert!(session.unread.is_some());
     assert!(block_on(session.media_loaded()).unwrap());
     assert!(session.unread.is_none());
+}
+
+#[test]
+fn ls5000_slide_preview_retries_rgb_and_keeps_the_first_ir_measurement() {
+    check_ls5000_slide_preview(285);
+}
+
+#[test]
+fn ls5000_500_dpi_preview_processes_the_accepted_capture_without_another_scan() {
+    check_ls5000_slide_preview(500);
+}
+
+fn check_ls5000_slide_preview(dpi: u16) {
+    use crate::{
+        dust::Quality,
+        protocol::{
+            data::Rect,
+            decode::Samples,
+            window::{self, Channel, Window},
+        },
+        scan::{
+            focus::Focus,
+            frame::{
+                PreviewOptions, preview_ls5000_slide_with, preview_ls5000_uninverted_streaming,
+            },
+            meter::Metering,
+            profile::Film,
+            window::Recipe,
+        },
+    };
+
+    const COLS: usize = 282;
+    const ROWS: usize = 407;
+    let frame = Rect {
+        left: 0,
+        top: 0,
+        right: COLS as u32 * 14,
+        bottom: ROWS as u32 * 14,
+    };
+    let mut session = ls5000();
+    let pitch = u32::from(session.capabilities().address.x_axis.optical_dpi / dpi);
+    let sensor_pixels = (frame.right / pitch) as usize;
+    let feed_lines = (frame.bottom / pitch) as usize;
+    session.caps.features.data_types |= DataTypes::EXPOSURE_READ | DataTypes::LEAK_READ;
+
+    let mut windows: Vec<Window> = Vec::new();
+    let mut raster = Vec::new();
+    let mut position = 0;
+    let mut passes = 0;
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (cdb[0], data) {
+            (0, Data::None) => 0,
+            (0x24, Data::Out(bytes)) => {
+                let descriptor = &bytes[window::HEADER..];
+                let w = Window::try_from(descriptor).unwrap();
+                assert_eq!(w.resolution, (dpi, dpi));
+                assert_eq!(w.size, (frame.right, frame.bottom));
+                assert_eq!(descriptor[26], 16);
+                assert_eq!(&descriptor[40..45], &[0, 0x81, 1, 2, 2]);
+                windows.push(w);
+                bytes.len()
+            }
+            (0x1b, Data::Out(ids)) => {
+                assert_eq!(ids, [9, 1, 2, 3]);
+                let exposures: Vec<_> = windows.iter().map(|w| w.exposure).collect();
+                let (expected, levels) = match passes {
+                    0 => ([9000, 12000, 12245, 12735], [9000u16, 18000, 12000, 50000]),
+                    1 => ([9000, 39321, 40123, 41729], [20000u16, 44000, 30000, 16000]),
+                    _ => panic!("unexpected third prescan"),
+                };
+                assert_eq!(exposures, expected);
+                raster.clear();
+                for _ in 0..feed_lines {
+                    for level in levels {
+                        for _ in 0..sensor_pixels {
+                            raster.extend_from_slice(&level.to_be_bytes());
+                        }
+                    }
+                }
+                passes += 1;
+                position = 0;
+                ids.len()
+            }
+            (0x25, Data::In(buf)) => {
+                reply_with_windows(buf, &mut windows);
+                buf.len()
+            }
+            (0x28, Data::In(buf)) if matches!(cdb[2], 0x8c | 0x93) => {
+                let words = if cdb[2] == 0x8c {
+                    10_000_u32.to_be_bytes().to_vec()
+                } else {
+                    vec![0xff; 6]
+                };
+                let mut reply = vec![cdb[2], cdb[5]];
+                reply.extend((words.len() as u32).to_be_bytes());
+                reply.extend(words);
+                buf.copy_from_slice(&reply[..buf.len()]);
+                buf.len()
+            }
+            (0x28, Data::In(buf)) if cdb[2] == 0 => {
+                let n = buf.len().min(raster.len() - position);
+                buf[..n].copy_from_slice(&raster[position..position + n]);
+                position += n;
+                n
+            }
+            _ => panic!("unexpected scanner command {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+
+    let mut completed_passes = 0;
+    let mut progress = |pass, _| {
+        completed_passes = completed_passes.max(pass);
+        std::ops::ControlFlow::Continue(())
+    };
+    let preview = if dpi == 285 {
+        block_on(preview_ls5000_slide_with(
+            &mut session,
+            frame,
+            Film::Positive,
+            &mut progress,
+        ))
+        .unwrap()
+    } else {
+        let recipe = Recipe::new(session.capabilities(), Some(dpi), 1, true, true);
+        let mut samples = Samples::default();
+        let mut before_ice = None;
+        let mut live = [0; 2];
+        let mut partial_pass = [false; 2];
+        let (scanned, preview) = block_on(preview_ls5000_uninverted_streaming(
+            &mut session,
+            &recipe,
+            frame,
+            PreviewOptions {
+                metering: Metering::new(Film::Positive),
+                focus: Focus::Hold,
+                ice: Some(Quality::Fine),
+                ..PreviewOptions::default()
+            },
+            &mut samples,
+            |original, _| {
+                assert!(before_ice.is_none());
+                assert_eq!((original.cols, original.rows), (feed_lines, sensor_pixels));
+                before_ice = Some([
+                    original.colors[0][0],
+                    original.colors[1][0],
+                    original.colors[2][0],
+                    original.ir[0],
+                ]);
+            },
+            |pass, status, partial| {
+                let image = partial.image().unwrap();
+                assert_eq!((image.stride, image.rows), (feed_lines, sensor_pixels));
+                assert!(image.cols >= live[pass - 1]);
+                if image.cols > 0 {
+                    assert_eq!(image.ir[image.cols - 1], [50_000, 16_000][pass - 1]);
+                    partial_pass[pass - 1] |= image.cols < image.stride;
+                }
+                live[pass - 1] = image.cols;
+                progress(pass, status)
+            },
+        ))
+        .unwrap();
+        assert_eq!(live, [feed_lines; 2]);
+        assert_eq!(partial_pass, [true; 2]);
+        assert_eq!(scanned.exposures.get(Channel::Red), Some(39321));
+        assert_eq!(scanned.exposures.get(Channel::Infrared), Some(9000));
+        assert!(scanned.cleaned.is_some());
+        let image = scanned.pass.image(&samples).unwrap();
+        assert_eq!((image.cols, image.rows), (feed_lines, sensor_pixels));
+        for (row, values) in image.ir.chunks_exact(image.stride).enumerate() {
+            for (col, &value) in values[..image.cols].iter().enumerate() {
+                assert_eq!(value, 16_000, "IR at ({col}, {row})");
+            }
+        }
+        assert_eq!(before_ice, Some([20_000, 44_000, 30_000, 16_000]));
+        // Fine ICE rounds the blue sample up by one in this preview.
+        assert_eq!(
+            [image.colors[0][0], image.colors[1][0], image.colors[2][0]],
+            [20_000, 44_000, 30_001],
+        );
+        preview
+    };
+    assert_eq!(completed_passes, 2);
+    assert_eq!(preview.rgbi().0, (ROWS, COLS));
+    assert_eq!(
+        preview.rgbi().1.next(),
+        Some([20_000, 44_000, 30_000, 16_000])
+    );
+    assert_eq!(preview.exposures.get(Channel::Infrared), Some(10026));
+    assert!(preview.ice_calibration().is_some());
+}
+
+#[test]
+fn ls5000_locked_negative_calibrates_full_frame_before_scanning_crop() {
+    ls5000_negative_frame(true, false, None);
+}
+
+#[test]
+fn ls5000_fresh_negative_meters_full_frame_before_scanning_crop() {
+    ls5000_negative_frame(false, false, None);
+}
+
+#[test]
+fn ls5000_negative_conversion_applies_fitted_tables_to_the_final_rgb() {
+    let raw = ls5000_negative_frame(false, false, None);
+    let converted = ls5000_negative_frame(false, true, None);
+    assert_ne!(raw, converted);
+    // Native table output at 0xA810. ICE can move the input by a few codes.
+    for (actual, native) in converted.into_iter().zip([3492, 3542, 3468]) {
+        assert!(actual.abs_diff(native) <= 2, "{converted:?}");
+    }
+}
+
+#[test]
+fn ls5000_locked_negative_conversion_uses_the_builtin_table_without_a_fit() {
+    let raw = ls5000_negative_frame(true, false, None);
+    let converted = ls5000_negative_frame(true, true, None);
+    // The simulated frame is below the white clip point after inversion.
+    let expected = raw.map(|code| (65535 * 787 / (u32::from(code) - 3027)) as u16);
+    assert_eq!(converted, expected);
+}
+
+#[test]
+fn ls5000_reuses_a_full_frame_ice_calibration_for_matching_scans() {
+    use crate::{
+        dust::Quality,
+        protocol::{
+            data::{Boundary, Rect},
+            decode::Samples,
+            window::{self, Channel, Window},
+        },
+        scan::{
+            analog_gain::AnalogGain,
+            autoexpose::Exposures,
+            focus::Focus,
+            frame::{Options, Phase, Processing, scan_frame_with_processing},
+            ls5000::preview_dpi,
+            meter::Metering,
+            profile::Film,
+            window::Recipe,
+        },
+    };
+    use std::ops::ControlFlow;
+
+    let full = Rect {
+        left: 0,
+        top: 0,
+        right: 282 * 14,
+        bottom: 407 * 14,
+    };
+    let crop = Rect {
+        left: 56,
+        top: 84,
+        right: 172,
+        bottom: 160,
+    };
+    let narrow = Rect { right: 124, ..crop };
+    let other = Rect {
+        top: full.bottom,
+        bottom: full.bottom * 2,
+        ..full
+    };
+    let next = Rect {
+        top: crop.top + other.top,
+        bottom: crop.bottom + other.top,
+        ..crop
+    };
+
+    let mut session = ls5000();
+    session.caps.features.data_types |= DataTypes::EXPOSURE_READ;
+    session.frames = Some(FrameTable::Boundary(Boundary {
+        frames: vec![full, other],
+    }));
+    let mut windows: Vec<Window> = Vec::new();
+    let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&captures);
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (cdb[0], data) {
+            (0, Data::None) => 0,
+            (0x24, Data::Out(bytes)) => {
+                if windows.len() == 4 {
+                    windows.clear();
+                }
+                let window = Window::try_from(&bytes[window::HEADER..]).unwrap();
+                if window.resolution.0 == 500 {
+                    assert!(!window.flags.contains(window::Flags::POSITIVE));
+                }
+                windows.push(window);
+                bytes.len()
+            }
+            (0x25, Data::In(buf)) => {
+                reply_with_windows(buf, &mut windows);
+                buf.len()
+            }
+            (0x1b, Data::Out(ids)) => {
+                assert_eq!(ids, [9, 1, 2, 3]);
+                recorded.lock().unwrap().push(windows[0].resolution.0);
+                ids.len()
+            }
+            (0x28, Data::In(buf)) if cdb[2] == 0 => {
+                for word in buf.as_chunks_mut::<2>().0 {
+                    word.copy_from_slice(&0xA810u16.to_be_bytes());
+                }
+                buf.len()
+            }
+            (0x28, Data::In(buf)) if cdb[2] == 0x8c => {
+                let mut reply = vec![cdb[2], cdb[5], 0, 0, 0, 4];
+                reply.extend(10000u32.to_be_bytes());
+                buf.copy_from_slice(&reply[..buf.len()]);
+                buf.len()
+            }
+            _ => panic!("unexpected scanner command {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+
+    let mut terms = Exposures::default();
+    for channel in [
+        Channel::Red,
+        Channel::Green,
+        Channel::Blue,
+        Channel::Infrared,
+    ] {
+        terms.set(channel, 24000);
+    }
+    let mut brighter_ir = terms.clone();
+    brighter_ir.set(Channel::Infrared, 25000);
+    let neutral = AnalogGain::default();
+    let green_gain = AnalogGain::new(0.0, [0.0, 0.2, 0.0]).unwrap();
+    let reduced = Recipe::new(&session.caps, Some(285), 1, true, true);
+    let selected = preview_dpi(&session.caps, full, full, Some(500));
+    assert_eq!(selected, 500);
+    assert_eq!(preview_dpi(&session.caps, full, full, Some(1000)), 285);
+    assert_eq!(preview_dpi(&session.caps, full, crop, Some(500)), 285);
+    let detailed = Recipe::new(&session.caps, Some(selected), 1, true, true);
+    let one = Recipe::new(&session.caps, Some(1000), 1, false, true);
+    let two = Recipe::new(&session.caps, Some(1000), 2, false, true);
+    let mut run = |frame, recipe: &Recipe, exposures, gain, quality, expected: &[u16]| {
+        // Keep the grain sequence equal when comparing fresh and cached output.
+        session.cleaner = Cleaner::default();
+        let mut samples = Samples::default();
+        let mut phases = Vec::new();
+        let scan = block_on(scan_frame_with_processing(
+            &mut session,
+            recipe,
+            frame,
+            Options {
+                exposures,
+                metering: Metering::new(Film::Negative),
+                clean: true,
+                focus: Focus::Hold,
+            },
+            &mut samples,
+            Processing {
+                analog_gain: gain,
+                ice_quality: quality,
+                ..Processing::default()
+            },
+            |phase, _| {
+                if phases.last() != Some(&phase) {
+                    phases.push(phase);
+                }
+                ControlFlow::Continue(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(std::mem::take(&mut *captures.lock().unwrap()), expected);
+        assert_eq!(phases.last(), Some(&Phase::Scan));
+        assert!(scan.pass.complete && scan.cleaned.is_some());
+        samples.colors
+    };
+
+    let paired = &[285, 1000];
+    let main = &[1000];
+    run(
+        full,
+        &reduced,
+        Some(&terms),
+        neutral,
+        Quality::Normal,
+        &[285],
+    );
+    run(
+        full,
+        &detailed,
+        Some(&terms),
+        neutral,
+        Quality::Fine,
+        &[500],
+    );
+    let fresh = run(crop, &one, Some(&terms), neutral, Quality::Normal, paired);
+    let cached = run(crop, &one, Some(&terms), neutral, Quality::Normal, main);
+    assert_eq!(fresh, cached);
+    run(narrow, &one, Some(&terms), neutral, Quality::Fine, main);
+    run(crop, &one, Some(&terms), green_gain, Quality::Fine, paired);
+    run(
+        crop,
+        &one,
+        Some(&brighter_ir),
+        green_gain,
+        Quality::Fine,
+        paired,
+    );
+    run(
+        crop,
+        &two,
+        Some(&brighter_ir),
+        green_gain,
+        Quality::Fine,
+        paired,
+    );
+    run(
+        crop,
+        &two,
+        Some(&brighter_ir),
+        green_gain,
+        Quality::Fine,
+        main,
+    );
+    run(
+        next,
+        &two,
+        Some(&brighter_ir),
+        green_gain,
+        Quality::Fine,
+        paired,
+    );
+    run(crop, &two, None, green_gain, Quality::Fine, paired);
+    run(
+        crop,
+        &two,
+        Some(&brighter_ir),
+        green_gain,
+        Quality::Fine,
+        paired,
+    );
+}
+
+#[test]
+fn ls5000_colour_negative_preview_applies_the_fitted_curves_to_one_capture() {
+    for dpi in [285, 500] {
+        ls5000_negative_frame(false, true, Some(dpi));
+    }
+}
+
+fn ls5000_negative_frame(
+    locked: bool,
+    render_negative: bool,
+    preview_dpi: Option<u16>,
+) -> [u16; 3] {
+    use crate::{
+        dust::Quality,
+        protocol::{
+            data::{Boundary, Rect},
+            decode::Samples,
+            window::{self, Channel, Window},
+        },
+        scan::{
+            autoexpose::Exposures,
+            focus::Focus,
+            frame::{
+                Options, Phase, PreviewOptions, Processing, preview_ls5000_with,
+                scan_frame_with_processing,
+            },
+            meter::Metering,
+            profile::Film,
+            window::Recipe,
+        },
+    };
+    use std::ops::ControlFlow;
+
+    let full = Rect {
+        top: 0,
+        left: 0,
+        right: 282 * 14,
+        bottom: 407 * 14,
+    };
+    let crop = Rect {
+        top: 56,
+        left: 84,
+        right: 172,
+        bottom: 160,
+    };
+    let mut session = ls5000();
+    session.frames = Some(FrameTable::Boundary(Boundary { frames: vec![full] }));
+    if !locked {
+        session.caps.features.data_types |= DataTypes::EXPOSURE_READ;
+    }
+    let recipe = Recipe::new(
+        &session.caps,
+        preview_dpi.or(Some(1000)),
+        if preview_dpi.is_some() { 1 } else { 2 },
+        true,
+        true,
+    );
+    let mut exposures = Exposures::default();
+    for (channel, value) in [
+        (Channel::Infrared, 11111),
+        (Channel::Red, 22222),
+        (Channel::Green, 33333),
+        (Channel::Blue, 44444),
+    ] {
+        exposures.set(channel, value);
+    }
+
+    let mut windows = Vec::new();
+    let passes = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&passes);
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (cdb[0], data) {
+            (0, Data::None) => 0,
+            (0x24, Data::Out(bytes)) => {
+                let descriptor = &bytes[window::HEADER..];
+                let window = Window::try_from(descriptor).unwrap();
+                if windows.len() == 4 {
+                    windows.clear();
+                }
+                let (dpi, frame, samples) = match counted.load(Ordering::Relaxed) {
+                    0 => (preview_dpi.unwrap_or(285), full, if locked { 2 } else { 1 }),
+                    1 if preview_dpi.is_none() => (1000, crop, 2),
+                    _ => panic!("unexpected extra pass"),
+                };
+                assert_eq!(window.resolution, (dpi, dpi));
+                assert_eq!(window.origin, (frame.left, frame.top));
+                assert_eq!(
+                    window.size,
+                    (frame.right - frame.left, frame.bottom - frame.top)
+                );
+                assert_eq!(window.bpp, 16);
+                let controls = if samples == 2 {
+                    [0x10, 0x80, 1, 0x12, 2]
+                } else {
+                    [0, 0x80, 1, 2, 2]
+                };
+                assert_eq!(&descriptor[40..45], &controls);
+                windows.push(window);
+                bytes.len()
+            }
+            (0x1b, Data::Out(ids)) => {
+                assert_eq!(ids, [9, 1, 2, 3]);
+                let terms: Vec<_> = windows.iter().map(|w| w.exposure).collect();
+                if locked {
+                    assert_eq!(terms, [11111, 22222, 33333, 44444]);
+                } else if counted.load(Ordering::Relaxed) == 0 {
+                    assert_eq!(terms, [9000, 16595, 39810, 53703]);
+                } else {
+                    assert_eq!(terms[0], 11652);
+                }
+                counted.fetch_add(1, Ordering::Relaxed);
+                ids.len()
+            }
+            (0x25, Data::In(buf)) => {
+                reply_with_windows(buf, &mut windows);
+                buf.len()
+            }
+            (0x28, Data::In(buf)) if cdb[2] == 0 => {
+                for word in buf.as_chunks_mut::<2>().0 {
+                    word.copy_from_slice(&0xA810_u16.to_be_bytes());
+                }
+                buf.len()
+            }
+            (0x28, Data::In(buf)) if cdb[2] == 0x8c && !locked => {
+                let mut reply = vec![cdb[2], cdb[5], 0, 0, 0, 4];
+                reply.extend(10_000_u32.to_be_bytes());
+                buf.copy_from_slice(&reply[..buf.len()]);
+                buf.len()
+            }
+            _ => panic!("unexpected scanner command {cdb:02x?}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+
+    let mut samples = Samples::default();
+    if let Some(dpi) = preview_dpi {
+        let (scanned, preview) = block_on(preview_ls5000_with(
+            &mut session,
+            &recipe,
+            full,
+            PreviewOptions {
+                metering: Metering::new(Film::Negative),
+                focus: Focus::Hold,
+                ..PreviewOptions::default()
+            },
+            &mut samples,
+            |pass, _| {
+                assert_eq!(pass, 1);
+                ControlFlow::Continue(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(passes.load(Ordering::Relaxed), 1);
+        assert_eq!(scanned.pass.layout.dpi, u32::from(dpi));
+        assert_eq!(scanned.exposures.get(Channel::Infrared), Some(9000));
+        assert_eq!(preview.exposures.get(Channel::Infrared), Some(11652));
+        assert_eq!(preview.rgbi().0, (407, 282));
+        let image = scanned.pass.image(&samples).unwrap();
+        assert_eq!(image.ir[0], 0xA810);
+        let output = std::array::from_fn(|c| image.colors[c][0]);
+        assert_eq!(
+            output,
+            preview.negative_inversion().unwrap().convert([0xA810; 3])
+        );
+        assert_ne!(output, [0xA810; 3]);
+        return output;
+    }
+    let mut phases = Vec::new();
+    let scanned = block_on(scan_frame_with_processing(
+        &mut session,
+        &recipe,
+        crop,
+        Options {
+            exposures: locked.then_some(&exposures),
+            metering: Metering::new(Film::Negative),
+            clean: true,
+            focus: Focus::Hold,
+        },
+        &mut samples,
+        Processing {
+            ice_quality: Quality::Fine,
+            render_negative,
+            ..Processing::default()
+        },
+        |phase, _| {
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+            }
+            ControlFlow::Continue(())
+        },
+    ))
+    .unwrap();
+
+    assert_eq!(passes.load(Ordering::Relaxed), 2);
+    assert_eq!(phases, [Phase::Meter(1), Phase::Scan]);
+    if locked {
+        assert_eq!(scanned.exposures, exposures);
+    } else {
+        assert_eq!(scanned.exposures.get(Channel::Infrared), Some(11652));
+        let next = Rect {
+            top: full.bottom,
+            bottom: full.bottom * 2,
+            ..full
+        };
+        let frame_fit = session.negative_fits.get(full, &scanned.exposures).unwrap();
+        let source_fit = session.negative_fits.get(next, &scanned.exposures).unwrap();
+        assert_eq!(
+            frame_fit.convert([0xA810; 3]),
+            source_fit.convert([0xA810; 3])
+        );
+        assert!(session.negative_fits.get(next, &exposures).is_none());
+    }
+    assert_eq!(
+        (scanned.pass.layout.pixels, scanned.pass.layout.lines),
+        (22, 26)
+    );
+    assert!(scanned.pass.complete);
+    assert!(scanned.cleaned.is_some());
+    assert_eq!(samples.ir.as_deref(), Some(&vec![0xA810; 22 * 26][..]));
+    std::array::from_fn(|c| samples.colors[c][0])
+}
+
+#[test]
+fn ls5000_focus_check_moves_to_the_point_and_reads_only_the_optical_patch() {
+    use crate::{
+        protocol::{
+            caps::other::ExecuteOps,
+            data::{Boundary, Rect},
+            decode::Samples,
+            window::{self, Channel, Window},
+        },
+        scan::{
+            autoexpose::Exposures,
+            focus::{Focus, Focused},
+            frame,
+            window::Recipe,
+        },
+    };
+
+    let full = Rect {
+        left: 500,
+        top: 1000,
+        right: 4500,
+        bottom: 6959,
+    };
+    let patch = Rect {
+        left: 800,
+        top: 1200,
+        right: 1184,
+        bottom: 1584,
+    };
+    let mut session = ls5000();
+    session.frames = Some(FrameTable::Boundary(Boundary { frames: vec![full] }));
+    session.caps.features.execute = ExecuteOps::of(&[Op::AutoFocus, Op::FocusMove]);
+    let recipe = Recipe::new(&session.caps, None, 1, true, false);
+    let mut exposures = Exposures::default();
+    for channel in [Channel::Red, Channel::Green, Channel::Blue] {
+        exposures.set(channel, 15000);
+    }
+    let mut phase = 0;
+    let mut windows = Vec::new();
+    session.transport = Box::new(Unit(move |cdb: &[u8], data: Data<'_>| {
+        let transferred = match (phase, cdb[0], data) {
+            (0, 0xe0, Data::Out(bytes)) => {
+                assert_eq!(cdb, [0xe0, 0, 0xa0, 0, 0, 0, 0, 0, 9, 0]);
+                assert_eq!(
+                    Operation::from_bytes(bytes).unwrap(),
+                    Operation {
+                        first: 896,
+                        second: 1488,
+                        ..Operation::default()
+                    }
+                );
+                phase = 1;
+                bytes.len()
+            }
+            (1, 0xc1, Data::None) => {
+                phase = 2;
+                0
+            }
+            (2, 0, Data::None) => {
+                phase = 3;
+                0
+            }
+            (3, 0xe1, Data::In(buf)) => {
+                assert_eq!(cdb, [0xe1, 0, 0xc1, 0, 0, 0, 0, 0, 9, 0]);
+                buf.copy_from_slice(
+                    &Operation {
+                        first: 412,
+                        ..Operation::default()
+                    }
+                    .to_bytes(),
+                );
+                phase = 4;
+                buf.len()
+            }
+            (4, 0x24, Data::Out(bytes)) => {
+                let window = Window::try_from(&bytes[window::HEADER..]).unwrap();
+                assert_eq!(window.resolution, (4000, 4000));
+                assert_eq!(window.origin, (patch.left, patch.top));
+                assert_eq!(window.size, (384, 384));
+                assert_eq!(window.exposure, 15000);
+                windows.push(window);
+                bytes.len()
+            }
+            (4, 0x1b, Data::Out(ids)) => {
+                assert_eq!(ids, [1, 2, 3]);
+                assert_eq!(windows.len(), 3);
+                phase = 5;
+                ids.len()
+            }
+            (5, 0x25, Data::In(buf)) => {
+                reply_with_windows(buf, &mut windows);
+                buf.len()
+            }
+            (5, 0, Data::None) => 0,
+            (5, 0x28, Data::In(buf)) if cdb[2] == 0 => {
+                buf.fill(0x49);
+                buf.len()
+            }
+            _ => panic!("unexpected scanner command {cdb:02x?} in phase {phase}"),
+        };
+        Completion {
+            status: Status::Good,
+            sense: None,
+            transferred,
+        }
+    }));
+
+    let mut samples = Samples::default();
+    let scanned = block_on(frame::scan_frame(
+        &mut session,
+        &recipe,
+        patch,
+        frame::Options {
+            exposures: Some(&exposures),
+            focus: Focus::Auto {
+                at: (0.25, 0.75),
+                color: None,
+            },
+            ..Default::default()
+        },
+        &mut samples,
+    ))
+    .unwrap();
+    assert_eq!(scanned.focused, Focused::Yes);
+    assert_eq!(scanned.focus_position, Some(412));
+    assert_eq!((scanned.pass.rows, scanned.pass.cols), (384, 384));
+    assert!(scanned.pass.complete);
+    assert!(scanned.cleaned.is_none());
+    assert!(samples.ir.is_none());
+    assert!(
+        samples
+            .colors
+            .iter()
+            .all(|plane| plane.len() == 384 * 384 && plane[0] == 0x4949)
+    );
 }
 
 #[test]

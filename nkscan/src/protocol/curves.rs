@@ -1,9 +1,8 @@
 //! The CCD's own response curves, `DataType::CcdData`
 //!
-//! A three-line sensor reads film through rows of photosites that do not share
-//! a transfer curve, so a flat patch comes off the bar with a pattern repeating
-//! every three rows. The block interleave spreads that along the feed, and it is
-//! the banding a single-line pass does not have.
+//! CCD rows can respond differently to the same light. On the LS-5000 the
+//! two rows read adjacent columns, so a flat patch can show alternating
+//! bright and dark columns. Other scanners can have more rows or wider gaps.
 //!
 //! The unit measures its own rows and hands the result over: one curve per row
 //! per type, each sampled at the levels `CcdMeasurement` lists. Correcting a row

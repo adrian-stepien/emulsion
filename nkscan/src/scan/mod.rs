@@ -5,7 +5,7 @@
 //! argument is legal stay down in `session`; picking between two mechanisms
 //! happens here, once, before anything moves.
 
-mod analog_gain;
+pub mod analog_gain;
 pub mod autoexpose;
 pub mod boundary;
 pub mod cache;
@@ -13,6 +13,7 @@ pub mod clean;
 pub mod focus;
 pub mod frame;
 pub mod framing;
+pub mod ls5000;
 pub mod meter;
 pub mod pass;
 pub mod profile;
