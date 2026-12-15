@@ -65,6 +65,8 @@ Once all checks pass, [Draft release](https://github.com/adrian-stepien/emulsion
 | Linux folder picker won’t open | Check the [XDG desktop portal and file chooser](https://docs.rs/rfd/latest/rfd/). |
 | Scanner missing | Close other scanner apps and click **Refresh**. Check [WinUSB](https://docs.rs/nusb/latest/nusb/#windows) on Windows or [USB permissions and udev rules](https://docs.rs/nusb/latest/nusb/#linux) on Linux. |
 
+For scanner errors, see [Diagnostics](scanning.md#diagnostics).
+
 ## Development
 
 Open the [sample scan](Emulsion-Sample.dng) without connecting to a scanner.
