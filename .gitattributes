@@ -1,0 +1,3 @@
+/build.cmd text eol=crlf
+/build.sh text eol=lf
+/scripts/package-macos.sh text eol=lf

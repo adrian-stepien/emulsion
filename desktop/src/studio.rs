@@ -14,7 +14,7 @@ pub fn icon() -> egui::IconData {
         .expect("Emulsion icon")
 }
 fn version() -> &'static str {
-    concat!(env!("CARGO_PKG_VERSION"), " · ", env!("EMULSION_BUILD"))
+    concat!(env!("EMULSION_VERSION"), " · ", env!("EMULSION_BUILD"))
 }
 fn file_name(path: &Path) -> String {
     path.file_name()

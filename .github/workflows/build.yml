@@ -1,0 +1,220 @@
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' || github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Formatting, Clippy and licences
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            desktop
+            nkscan
+      - name: Check formatting
+        run: |
+          cargo fmt --manifest-path desktop/Cargo.toml --check
+          cargo fmt --manifest-path nkscan/Cargo.toml --check
+      - name: Check warnings
+        run: |
+          cargo clippy --locked --manifest-path desktop/Cargo.toml --tests -- -D warnings
+          cargo clippy --locked --manifest-path nkscan/Cargo.toml --features cli --tests -- -D warnings
+      - name: Check third-party notices
+        run: python3 scripts/notices.py --check
+
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS · Apple Silicon
+            runner: macos-26
+            target: aarch64-apple-darwin
+            arch: arm64
+          - platform: macOS · Intel
+            runner: ${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && 'macos-15-intel' || 'macos-26' }}
+            target: x86_64-apple-darwin
+            arch: x86_64
+          - platform: Windows · x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            package: Emulsion-Windows-x64.zip
+          - platform: Linux · x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            package: Emulsion-Linux-x64.tar.gz
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE: ${{ matrix.package }}
+      CROSS_COMPILE: ${{ matrix.arch == 'x86_64' && matrix.runner == 'macos-26' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Branch builds use the most recent version tag reachable from HEAD.
+          fetch-depth: 0
+      - name: Prepare the Rust toolchain
+        shell: bash
+        run: |
+          rustc -vV
+          if [[ "$CROSS_COMPILE" == true ]]; then
+            test "$(rustc --print host-tuple)" = aarch64-apple-darwin
+            rustup target add "$TARGET"
+          else
+            test "$(rustc --print host-tuple)" = "$TARGET"
+          fi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop
+          key: ${{ matrix.target }}
+      - name: Build Emulsion
+        if: runner.os != 'Windows'
+        env:
+          EMULSION_MACOS_TARGET: ${{ matrix.target }}
+        run: ./build.sh
+      - name: Build Emulsion on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call build.cmd
+      - name: Run offline tests
+        if: env.CROSS_COMPILE != 'true'
+        shell: bash
+        run: |
+          # Only change the test builds. Keep release settings for tags and manual runs.
+          desktop=()
+          scanner=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == branch ) ]]; then
+            desktop=(--config profile.release.package.emulsion.opt-level=0)
+            scanner=(--config profile.release.package.nkscan.opt-level=0)
+          fi
+          cargo test --locked --release --target "$TARGET" --manifest-path desktop/Cargo.toml "${desktop[@]}"
+          cargo test --locked --release --target "$TARGET" --manifest-path nkscan/Cargo.toml --features cli --target-dir desktop/target "${scanner[@]}"
+      - name: Check the Mac app architecture and notices
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          app=dist/Emulsion.app
+          test "$(lipo -archs "$app/Contents/MacOS/emulsion")" = "$ARCH"
+          cmp desktop/THIRD-PARTY-NOTICES.txt "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+          mv "$app" "Emulsion-$ARCH.app"
+      # Pass the two apps to the DMG job without listing them as downloads.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        with:
+          key: mac-${{ github.run_id }}-${{ matrix.arch }}
+          path: Emulsion-${{ matrix.arch }}.app
+      - name: Package the Windows app
+        if: runner.os == 'Windows'
+        run: |
+          Compress-Archive -Path dist/emulsion.exe, dist/THIRD-PARTY-NOTICES.txt -DestinationPath $env:PACKAGE
+          Expand-Archive -Path $env:PACKAGE -DestinationPath "$env:RUNNER_TEMP/check"
+          foreach ($file in 'emulsion.exe', 'THIRD-PARTY-NOTICES.txt') {
+            if ((Get-FileHash "dist/$file").Hash -ne (Get-FileHash "$env:RUNNER_TEMP/check/$file").Hash) {
+              throw "Archive differs from dist/$file"
+            }
+          }
+      - name: Package the Linux app
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf "$PACKAGE" -C dist emulsion THIRD-PARTY-NOTICES.txt
+          tar -xzf "$PACKAGE" -C "$RUNNER_TEMP"
+          test -x "$RUNNER_TEMP/emulsion"
+          cmp dist/emulsion "$RUNNER_TEMP/emulsion"
+          cmp desktop/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'macOS'
+        with:
+          path: ${{ matrix.package }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: Universal Mac DMG
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mac-${{ github.run_id }}-arm64
+          path: Emulsion-arm64.app
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mac-${{ github.run_id }}-x86_64
+          path: Emulsion-x86_64.app
+          fail-on-cache-miss: true
+      - name: Combine the native executables and verify the DMG
+        run: |
+          exe=Contents/MacOS/emulsion
+          notices=Contents/Resources/THIRD-PARTY-NOTICES.txt
+          cmp "Emulsion-arm64.app/$notices" "Emulsion-x86_64.app/$notices"
+          for arch in arm64 x86_64; do
+            codesign --verify --strict "Emulsion-$arch.app"
+            test "$(lipo -archs "Emulsion-$arch.app/$exe")" = "$arch"
+          done
+          mkdir disk
+          app=disk/Emulsion.app
+          ditto Emulsion-arm64.app "$app"
+          lipo -create "Emulsion-arm64.app/$exe" "Emulsion-x86_64.app/$exe" -output "$app/$exe"
+          codesign --force --sign - "$app"
+          codesign --verify --strict --all-architectures "$app"
+          lipo "$app/$exe" -verify_arch arm64
+          lipo "$app/$exe" -verify_arch x86_64
+          ln -s /Applications disk/Applications
+          hdiutil create -volname Emulsion -srcfolder disk -format UDZO Emulsion-macOS-universal.dmg
+          hdiutil verify Emulsion-macOS-universal.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: Emulsion-macOS-universal.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: Verify downloads and generate checksums
+    needs: [checks, build, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: Emulsion-*
+          merge-multiple: true
+          skip-decompress: true
+      - run: |
+          sha256sum Emulsion-macOS-universal.dmg \
+            Emulsion-Windows-x64.zip Emulsion-Linux-x64.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: SHA256SUMS
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

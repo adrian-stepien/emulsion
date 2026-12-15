@@ -2475,7 +2475,7 @@ fn silverfast_batch_keeps_existing_tiffs_and_reports_a_bad_master() {
         ))
         .unwrap()
     };
-    let second_tiff = output.join("Other roll/missing.tiff");
+    let second_tiff = output.join("Other roll").join("missing.tiff");
     assert_eq!(
         export(vec![(duplicate.clone(), settings)]),
         format!("Saved {}", second_tiff.display())

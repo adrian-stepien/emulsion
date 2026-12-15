@@ -1,0 +1,18 @@
+{
+  "fill" : { "solid" : "srgb:0.018,0.129,0.137,1.000" },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "image-name" : "Emulsion.png",
+          "name" : "Film",
+          "glass" : false,
+          "position" : { "scale" : 1.24, "translation-in-points" : [0, 0] }
+        }
+      ],
+      "name" : "Emulsion",
+      "translucency" : { "enabled" : false, "value" : 0 }
+    }
+  ],
+  "supported-platforms" : { "squares" : "shared" }
+}
