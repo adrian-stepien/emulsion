@@ -70,6 +70,42 @@ fn scanner_rgb_hash(samples: &Samples, pass: &Pass) -> u64 {
     fingerprint
 }
 
+#[cfg(feature = "tiff-output")]
+#[test]
+fn negative_fine_preview_and_master_agree_for_the_same_samples() {
+    use crate::scan::hdri::{Metadata, Scan, TiffGamma};
+
+    let (mut preview, pass) = ls5000_ice_fixture(500);
+    let calibration = dust::Calibration {
+        c: 0.01,
+        ir_ref: 61_500.0,
+    };
+    let film = Film::Negative;
+    let quality = dust::Quality::Fine;
+    let metadata = Metadata {
+        model: crate::protocol::model::Model::Ls5000,
+        film,
+        ice: Some(quality),
+        calibration: Some(calibration.clone()),
+        gamma: TiffGamma::Linear,
+        crop: [0, 0, pass.cols as u32, pass.rows as u32],
+    };
+    let mut review = Scan::from_capture(&pass, preview.clone(), metadata).unwrap();
+    review.clean_rgb(film, quality).unwrap();
+    clean_ls5000_raster(
+        &mut dust::Cleaner::default(),
+        &mut preview,
+        &pass,
+        Ls5000Calibration::Prescan(&calibration),
+        quality,
+        [1.0; 3],
+        Some(film),
+    )
+    .unwrap();
+    assert_eq!(preview.colors, review.rgb);
+    assert_eq!(preview.ir.as_ref(), Some(&review.ir));
+}
+
 #[test]
 fn ls5000_combined_ice_matches_nikons_285_dpi_pass() {
     let (original, pass) = ls5000_ice_fixture(LS5000_ICE_DPI);

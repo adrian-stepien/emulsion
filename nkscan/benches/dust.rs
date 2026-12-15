@@ -164,3 +164,34 @@ fn clean(bencher: divan::Bencher) {
 fn clean_35mm(bencher: divan::Bencher) {
     clean_frame(bencher, ROWS_35, COLS_35);
 }
+
+/// Include both raster rotations in the LS-5000 timing. Set NKSCAN_DNG to
+/// measure a specific RGB+IR capture instead of the generated 35 mm frame.
+#[cfg(feature = "tiff-output")]
+#[divan::bench(args = [dust::Quality::Normal, dust::Quality::Fine], sample_size = 1)]
+fn ls5000_dng(bencher: divan::Bencher, quality: dust::Quality) {
+    use nkscan::scan::hdri::{self, Scan};
+    let master = if let Some(path) = std::env::var_os("NKSCAN_DNG") {
+        hdri::read(std::fs::File::open(path).expect("open NKSCAN_DNG")).expect("read DNG")
+    } else {
+        let scan = frame(ROWS_35, COLS_35);
+        Scan {
+            rgb: scan.colors.try_into().unwrap(),
+            ir: scan.ir,
+            metadata: None,
+            dimensions: (COLS_35 as u32, ROWS_35 as u32),
+            dpi: 4000,
+        }
+    };
+    let film = master.metadata.as_ref().map_or(Film::Positive, |m| m.film);
+    bencher
+        .counter(ItemsCount::new(master.ir.len()))
+        .with_inputs(|| Scan {
+            rgb: master.rgb.clone(),
+            ir: master.ir.clone(),
+            metadata: master.metadata.clone(),
+            dimensions: master.dimensions,
+            dpi: master.dpi,
+        })
+        .bench_local_refs(|scan| scan.clean_rgb(film, quality).unwrap());
+}

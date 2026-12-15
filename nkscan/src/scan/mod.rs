@@ -13,10 +13,14 @@ pub mod clean;
 pub mod focus;
 pub mod frame;
 pub mod framing;
+#[cfg(feature = "tiff-output")]
+pub mod hdri;
 pub mod ls5000;
 pub mod meter;
 pub mod pass;
 pub mod profile;
 pub mod strip;
 pub mod thumbnail;
+#[cfg(feature = "tiff-output")]
+pub mod tiff_output;
 pub mod window;

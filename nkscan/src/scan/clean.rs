@@ -199,13 +199,25 @@ pub fn clean_frame(
     model: Option<Model>,
     film: Film,
 ) -> Result<usize, Error> {
+    clean_frame_at_quality(samples, pass, model, film, dust::Quality::Normal)
+}
+
+/// Run the requested ICE strength on full-range samples after the caller
+/// has retained its uncorrected preview and raw histogram.
+pub fn clean_frame_at_quality(
+    samples: &mut Samples,
+    pass: &Pass,
+    model: Option<Model>,
+    film: Film,
+    quality: dust::Quality,
+) -> Result<usize, Error> {
     clean_frame_with(
         &mut dust::Cleaner::default(),
         samples,
         pass,
         model,
         film,
-        dust::Quality::Normal,
+        quality,
         [1.0; 3],
     )
 }
@@ -242,15 +254,37 @@ pub(crate) fn clean_frame_with(
         });
     };
 
-    let scan = dust::Prescan {
-        red: &samples.colors[indices[0]],
+    clean_planes(
+        cleaner,
+        rgb_mut(&mut samples.colors, indices),
         ir,
-        rows: pass.rows,
-        cols: pass.cols,
+        (pass.rows, pass.cols),
+        (model, film),
+        &opts,
+        gains,
+    )
+}
+
+/// Both a completed pass and a reopened master hold full-scale samples in
+/// image order. Use the same calibration and repair path for both.
+pub(crate) fn clean_planes(
+    cleaner: &mut dust::Cleaner,
+    [r, g, b]: [&mut [u16]; 3],
+    ir: &[u16],
+    (rows, cols): (usize, usize),
+    (model, film): (Option<Model>, Film),
+    opts: &dust::Options,
+    gains: [f64; 3],
+) -> Result<usize, Error> {
+    let scan = dust::Prescan {
+        red: r,
+        ir,
+        rows,
+        cols,
     };
     let cal = match model {
         Some(Model::Ls5000 | Model::Ls50) => {
-            ls5000_calibration_from_scan(&scan, pass.layout.dpi, film, gains[0], None)
+            ls5000_calibration_from_scan(&scan, opts.dpi, film, gains[0], None)
         }
         _ => calibration_from_scan(&scan, film),
     }
@@ -260,15 +294,12 @@ pub(crate) fn clean_frame_with(
     })?;
     debug!(?cal, "ICE calibration");
 
-    let [r, g, b] = rgb_mut(&mut samples.colors, indices);
     scale_rgb([&mut *r, &mut *g, &mut *b], gains);
     let color = [r, g, b];
     if matches!(model, Some(Model::Ls4000 | Model::Ls40)) {
-        return Ok(dust::clean_legacy(
-            color, ir, &cal, pass.rows, pass.cols, &opts,
-        ));
+        return Ok(dust::clean_legacy(color, ir, &cal, rows, cols, opts));
     }
-    Ok(cleaner.clean(color, ir, &cal, pass.rows, pass.cols, &opts))
+    Ok(cleaner.clean(color, ir, &cal, rows, cols, opts))
 }
 
 pub(crate) enum Ls5000Calibration<'a> {

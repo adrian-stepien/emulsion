@@ -4,7 +4,7 @@
 //! take the pass. What that costs is a stage move each way, so it is done once
 //! per frame rather than once per channel.
 
-use crate::{cache, cancel, cli, io};
+use crate::{cache, cancel, cli};
 use anyhow::{anyhow, bail};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use nkscan::{
@@ -18,6 +18,7 @@ use nkscan::{
         meter::Metering,
         pass::Progress,
         profile::Film,
+        tiff_output as io,
         window::Recipe,
     },
     session::Session,

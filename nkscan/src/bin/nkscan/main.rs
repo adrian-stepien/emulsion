@@ -9,8 +9,6 @@ mod cancel;
 mod cli;
 mod dump;
 mod eject;
-mod io;
-mod mono;
 mod progress;
 mod scan;
 

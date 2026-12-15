@@ -7,18 +7,19 @@
 //! Uncompressed: the samples are film grain, which deflates poorly, and the
 //! write is hundreds of megabytes either way.
 
-use crate::mono::{self, Luminance};
-use anyhow::{Context, Result, bail};
-use nkscan::{
+mod mono;
+use crate::{
     protocol::{
         decode::{Samples, filled_columns},
         window::Channel,
     },
     scan::pass::Pass,
 };
+use anyhow::{Context, Result, bail, ensure};
+use mono::Luminance;
 use std::{
     fs::File,
-    io::BufWriter,
+    io::{BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
 use tiff::{
@@ -201,6 +202,46 @@ impl Source<'_> {
     }
 }
 
+/// Write full-frame RGB planes as 16-bit TIFF, with resolution in pixels per inch.
+pub fn write_rgb16(
+    output: impl Write + Seek,
+    dimensions: (u32, u32),
+    dpi: u32,
+    planes: [&[u16]; 3],
+) -> Result<()> {
+    write_rgb16_with_description(output, dimensions, dpi, planes, None, None)
+}
+
+pub(super) fn write_rgb16_with_description(
+    output: impl Write + Seek,
+    (width, height): (u32, u32),
+    dpi: u32,
+    planes: [&[u16]; 3],
+    description: Option<&str>,
+    comparison: Option<&[u8]>,
+) -> Result<()> {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&pixels| pixels > 0);
+    ensure!(
+        planes.iter().all(|plane| Some(plane.len()) == pixels),
+        "RGB planes do not match the TIFF dimensions"
+    );
+    write_tiff::<RGB16>(
+        output,
+        (width, height),
+        width as usize,
+        dpi,
+        &planes,
+        Source::Planes(&[0, 1, 2]),
+        TiffTags {
+            description,
+            comparison,
+            ..Default::default()
+        },
+    )
+}
+
 /// Write `source` to one file, a strip at a time
 ///
 /// `planes` is one slice per channel, never interleaved; a TIFF holds only
@@ -215,26 +256,62 @@ fn write_planes<C>(
 where
     C: ColorType<Inner = u16>,
 {
-    let file =
-        BufWriter::new(File::create(path).with_context(|| format!("creating {}", path.display()))?);
-    let mut tiff = TiffEncoder::new(file)?;
-    // Only what arrived. The tail of a short pass is padding, not film
-    let (cols, stride) = (filled_columns(planes, pass.rows, pass.cols), pass.cols);
-    let mut image = tiff.new_image::<C>(cols as u32, pass.rows as u32)?;
-
-    // 2-10 resolves both axes to the same pitch for a scan, so one number
-    image.resolution(
-        ResolutionUnit::Inch,
-        Rational {
-            n: pass.layout.dpi,
-            d: 1,
-        },
+    let mut file = BufWriter::new(
+        File::create_new(path).with_context(|| format!("creating {}", path.display()))?,
     );
-    if let Some(icc) = icc {
-        image.encoder().write_tag(Tag::IccProfile, icc)?;
+    // Only what arrived. The tail of a short pass is padding, not film
+    let cols = filled_columns(planes, pass.rows, pass.cols);
+    let per_pixel = source.per_pixel();
+    write_tiff::<C>(
+        &mut file,
+        (cols as u32, pass.rows as u32),
+        pass.cols,
+        pass.layout.dpi,
+        planes,
+        source,
+        TiffTags {
+            icc,
+            ..Default::default()
+        },
+    )?;
+    file.flush()?;
+    debug!(path = %path.display(), samples = per_pixel, "wrote");
+    Ok(())
+}
+
+#[derive(Default)]
+struct TiffTags<'a> {
+    icc: Option<&'a [u8]>,
+    description: Option<&'a str>,
+    comparison: Option<&'a [u8]>,
+}
+
+fn write_tiff<C: ColorType<Inner = u16>>(
+    output: impl Write + Seek,
+    (width, height): (u32, u32),
+    stride: usize,
+    dpi: u32,
+    planes: &[&[u16]],
+    source: Source<'_>,
+    metadata: TiffTags<'_>,
+) -> Result<()> {
+    let mut tiff = TiffEncoder::new(output)?;
+    let mut image = tiff.new_image::<C>(width, height)?;
+    let tags = image.encoder();
+    tags.write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch.to_u16())?;
+    tags.write_tag(Tag::XResolution, Rational { n: dpi, d: 1 })?;
+    tags.write_tag(Tag::YResolution, Rational { n: dpi, d: 1 })?;
+    if let Some(icc) = metadata.icc {
+        tags.write_tag(Tag::IccProfile, icc)?;
+    }
+    if let Some(description) = metadata.description {
+        tags.write_tag(Tag::ImageDescription, description)?;
+    }
+    if let Some(view) = metadata.comparison {
+        tags.write_tag(super::hdri::exposure::TAG, view)?;
     }
 
-    // Already full scale: `to_full_scale` stretched the buffer after the pass
+    let cols = width as usize;
     let at = |pixel: usize, plane: usize| planes[plane][(pixel / cols) * stride + pixel % cols];
 
     let per_pixel = source.per_pixel();
@@ -247,29 +324,42 @@ where
 
         strip.clear();
         strip.reserve(count);
-        for pixel in first..first + pixels {
-            match &source {
-                Source::Planes(planes) => strip.extend(planes.iter().map(|&p| at(pixel, p))),
-                Source::Luminance { planes, luminance } => strip.push(luminance.of([
-                    at(pixel, planes[0]),
-                    at(pixel, planes[1]),
-                    at(pixel, planes[2]),
-                ])),
+        match &source {
+            // Full-width RGB exports have no row padding. Interleave three
+            // contiguous slices without dividing by the width at every pixel.
+            &Source::Planes(&[r, g, b]) if stride == cols => {
+                let [r, g, b] = [r, g, b].map(|p| &planes[p][first..first + pixels]);
+                strip.resize(count, 0);
+                for (i, pixel) in strip.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *pixel = [r[i], g[i], b[i]];
+                }
+            }
+            Source::Planes(planes) => {
+                for pixel in first..first + pixels {
+                    strip.extend(planes.iter().map(|&p| at(pixel, p)));
+                }
+            }
+            Source::Luminance { planes, luminance } => {
+                for pixel in first..first + pixels {
+                    strip.push(luminance.of([
+                        at(pixel, planes[0]),
+                        at(pixel, planes[1]),
+                        at(pixel, planes[2]),
+                    ]));
+                }
             }
         }
         image.write_strip(&strip)?;
         done += count;
     }
     image.finish()?;
-
-    debug!(path = %path.display(), samples = per_pixel, "wrote");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nkscan::protocol::image::Layout;
+    use crate::protocol::image::Layout;
     use tiff::decoder::{Decoder, DecodingResult};
 
     /// The unit pads a pass that runs out of film rather than truncating it,
