@@ -7,6 +7,7 @@ use tracing_subscriber::EnvFilter;
 mod cache;
 mod cancel;
 mod cli;
+mod convert_hdri;
 mod dump;
 mod eject;
 mod progress;
@@ -88,6 +89,7 @@ fn main() -> anyhow::Result<()> {
             progress::clear();
             outcome?
         }
+        cli::Action::ConvertHdri(args) => convert_hdri::run(args)?,
         cli::Action::Dump(args) => pollster::block_on(dump::run(args))?,
         cli::Action::Eject(args) => pollster::block_on(eject::run(args))?,
     }

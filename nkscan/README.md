@@ -24,6 +24,26 @@ nkscan scan --lock-ae --samples 2 --ir --format 66
 
 ![demo gif](docs/demo.gif)
 
+### Convert DNG masters offline
+
+```sh
+nkscan convert-hdri "/path/to/roll" \
+  --output-dir "/path/to/tiffs" \
+  --film negative --ice normal --gamma 2.2
+```
+
+Pass one DNG or a folder of DNGs. The converter writes 16-bit RGB TIFFs
+with the original filenames and capture resolution. It checks for existing
+outputs before starting and stops at the first error.
+
+For nkscan masters, omit `--film`, `--ice` and `--gamma` to use the saved
+film type, calibration, ICE strength, TIFF crop and gamma. For SilverFast
+HDRi files, supply `--film`. The converter estimates calibration from the
+saved scan when ICE is enabled.
+
+Use `--ice off --gamma 1` to preserve the original RGB samples within the
+exported area. Both formats keep the original film polarity.
+
 ## Options
 
 <details>

@@ -28,6 +28,8 @@ pub enum Action {
     List,
     /// Perform a scan. Defaults to batch scanning with sensible defaults.
     Scan(Scan),
+    /// Convert HDRi masters to 16-bit RGB TIFFs
+    ConvertHdri(ConvertHdri),
     /// Dump a scanner's INQUIRY pages. Reads only; nothing moves.
     Dump(Dump),
     /// Eject the loaded film or holder
@@ -46,6 +48,45 @@ pub struct Eject {
 pub struct Dump {
     /// The scanner to read. Optional, will default to the first found.
     pub device: Option<String>,
+}
+
+#[derive(clap::Args)]
+pub struct ConvertHdri {
+    /// An HDRi DNG or a folder of DNGs
+    pub input: PathBuf,
+
+    /// Directory for the exported TIFFs
+    #[arg(long)]
+    pub output_dir: PathBuf,
+
+    /// Film type for HDRi masters without saved nkscan settings.
+    #[arg(long, value_enum)]
+    pub film: Option<Film>,
+
+    /// Infrared dust and scratch removal. Defaults to the saved setting or Off.
+    #[arg(long, value_enum, ignore_case = true)]
+    pub ice: Option<Ice>,
+
+    /// Output gamma. Defaults to the saved setting or 1.0.
+    #[arg(long)]
+    pub gamma: Option<f64>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Ice {
+    Off,
+    Normal,
+    Fine,
+}
+
+impl Ice {
+    pub fn quality(self) -> Option<Quality> {
+        match self {
+            Self::Off => None,
+            Self::Normal => Some(Quality::Normal),
+            Self::Fine => Some(Quality::Fine),
+        }
+    }
 }
 
 /// What to scan and how
