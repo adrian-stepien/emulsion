@@ -78,6 +78,22 @@ Options:
       --clean
           Remove dust and scratches using the infrared channel
 
+      --ice-quality <ICE_QUALITY>
+          Enable Digital ICE at the specified quality. --clean uses Normal by default
+          [possible values: normal, fine]
+
+      --analog-gain <ANALOG_GAIN>
+          LS-5000 master Analog Gain in EV (-2 to +2)
+
+      --red-gain <RED_GAIN>
+          LS-5000 red Analog Gain in EV (-2 to +2)
+
+      --green-gain <GREEN_GAIN>
+          LS-5000 green Analog Gain in EV (-2 to +2)
+
+      --blue-gain <BLUE_GAIN>
+          LS-5000 blue Analog Gain in EV (-2 to +2)
+
       --no-eject
           Don't eject at the end of the strip
 

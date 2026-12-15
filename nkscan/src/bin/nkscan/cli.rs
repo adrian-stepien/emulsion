@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use nkscan::{protocol::caps::film::FilmFormat, scan::profile::Film};
+use nkscan::{dust::Quality, protocol::caps::film::FilmFormat, scan::profile::Film};
 use std::{path::PathBuf, str::FromStr, sync::LazyLock};
 use tracing_subscriber::filter::LevelFilter;
 
@@ -96,6 +96,26 @@ pub struct Scan {
     /// Remove dust and scratches using the infrared channel.
     #[arg(long)]
     pub clean: bool,
+
+    /// Enable Digital ICE at the specified quality. --clean uses Normal by default.
+    #[arg(long, value_enum)]
+    pub ice_quality: Option<Quality>,
+
+    /// LS-5000 master Analog Gain in EV (-2 to +2).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub analog_gain: f64,
+
+    /// LS-5000 red Analog Gain in EV (-2 to +2).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub red_gain: f64,
+
+    /// LS-5000 green Analog Gain in EV (-2 to +2).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub green_gain: f64,
+
+    /// LS-5000 blue Analog Gain in EV (-2 to +2).
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+    pub blue_gain: f64,
 
     /// Don't eject at the end of the strip
     #[arg(long)]

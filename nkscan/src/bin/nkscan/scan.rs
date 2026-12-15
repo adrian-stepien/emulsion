@@ -11,6 +11,7 @@ use nkscan::{
     error::Error,
     protocol::decode::Samples,
     scan::{
+        analog_gain::AnalogGain,
         autoexpose::Exposures,
         focus::Focus,
         frame::{self, Phase},
@@ -116,6 +117,11 @@ async fn run_cancellable(session: &mut Session, args: cli::Scan) -> anyhow::Resu
         frames,
         ir,
         clean,
+        ice_quality,
+        analog_gain,
+        red_gain,
+        green_gain,
+        blue_gain,
         no_eject,
         thumbnail: save_thumbnail,
         format,
@@ -123,11 +129,21 @@ async fn run_cancellable(session: &mut Session, args: cli::Scan) -> anyhow::Resu
         rediscover,
     } = args;
 
+    let mut clean = clean || ice_quality.is_some();
+    let analog_gain = AnalogGain::new(analog_gain, [red_gain, green_gain, blue_gain])?;
     // Silver grains stop infrared as they stop light, so the mask a
     // black and white negative returns is the picture again rather than
     // the dust on it
     if film == Film::MonochromeNegative && (ir || clean) {
-        bail!("--ir and --clean do not work on black and white negatives");
+        bail!("infrared capture and Digital ICE require film that transmits infrared");
+    }
+
+    if clean
+        && session.capabilities().identity.model() == Some(nkscan::protocol::model::Model::Ls5000)
+        && let Some(reason) = film.ls5000_ice_warning()
+    {
+        eprintln!("Digital ICE off. {reason}");
+        clean = false;
     }
 
     let caps = session.capabilities();
@@ -286,6 +302,11 @@ async fn run_cancellable(session: &mut Session, args: cli::Scan) -> anyhow::Resu
             let mut meter_bar: Option<ProgressBar> = None;
             let mut scan_bar: Option<ProgressBar> = None;
             let mut shown = 0;
+            let prescan_label = if locked.is_some() {
+                "calibration"
+            } else {
+                "meter"
+            };
 
             let options = frame::Options {
                 exposures: locked.as_ref(),
@@ -293,12 +314,17 @@ async fn run_cancellable(session: &mut Session, args: cli::Scan) -> anyhow::Resu
                 clean,
                 focus: Focus::default(),
             };
-            let scanned = frame::scan_frame_with(
+            let scanned = frame::scan_frame_with_processing(
                 session,
                 &recipe,
                 frame,
                 options,
                 &mut samples,
+                frame::Processing {
+                    ice_quality: ice_quality.unwrap_or_default(),
+                    analog_gain,
+                    ..Default::default()
+                },
                 |phase, p| {
                     match phase {
                         Phase::Meter(pass) => {
@@ -306,10 +332,10 @@ async fn run_cancellable(session: &mut Session, args: cli::Scan) -> anyhow::Resu
                             if pass != shown
                                 && let Some(bar) = &meter_bar
                             {
-                                bar.set_message(format!("meter {pass}"));
+                                bar.set_message(format!("{prescan_label} {pass}"));
                             }
                             shown = pass;
-                            report(&mut meter_bar, || format!("meter {pass}"), p);
+                            report(&mut meter_bar, || format!("{prescan_label} {pass}"), p);
                         }
                         Phase::Scan => {
                             if let Some(bar) = meter_bar.take() {
