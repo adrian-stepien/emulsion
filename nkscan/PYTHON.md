@@ -9,6 +9,8 @@ python -m pip install maturin
 maturin develop --features python
 ```
 
+The package installs NumPy for the image planes returned by the scanner.
+
 To build a wheel, run `maturin build --release --features python --out dist`. The package on PyPI follows the upstream project.
 
 ## Quick start
@@ -45,7 +47,7 @@ caps = session.capabilities
 print(caps.vendor, caps.product, caps.optical_dpi)
 
 if not caps.multi_line:
-    hide("superfine")        # this unit never reads three lines at once
+    hide("superfine")        # this scanner only supports single-line readout
 if not caps.thumbnail:
     hide("keep thumbnail")   # discovery takes no thumbnail pass
 if not caps.eject:
@@ -78,6 +80,10 @@ exposures = session.meter_frame(frames[1], infrared=True, **metering)
 for frame in frames:
     session.scan_frame(frame, infrared=True, exposures=exposures)
 ```
+
+Use `ice_quality="fine"` to enable Fine Digital ICE. `clean=True` uses Normal by default.
+
+On the LS-5000, `analog_gain=(0.5, 0.25, 0, -0.25)` sets the master, red, green and blue Analog Gain for an RGB scan. Each adjustment is limited to −2 to +2 EV. It changes the RGB samples and leaves the scanner exposure and infrared plane unchanged.
 
 ## Focus
 

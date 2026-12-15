@@ -7,6 +7,7 @@
 
 use crate::{
     device::{self, Device as RustDevice},
+    dust::Quality,
     error::Error,
     protocol::{
         caps::{
@@ -20,6 +21,7 @@ use crate::{
     },
     scan::{
         self,
+        analog_gain::AnalogGain,
         autoexpose::Exposures,
         focus::{Focus, Focused},
         frame::{self, Phase},
@@ -727,7 +729,10 @@ impl PySession {
     ///
     /// `film` and `format` are as for `discover_frames`, and `base_density` is
     /// `Discovery.base_density`. `lock_white_balance` defaults to
-    /// `Capabilities.locks_white_balance(film)`
+    /// `Capabilities.locks_white_balance(film)`.
+    /// Set `ice_quality` to "normal" or "fine" to enable Digital ICE with that
+    /// setting. `clean=True` alone uses Normal.
+    /// On the LS-5000, `analog_gain` is (master, red, green, blue) in EV.
     #[pyo3(signature = (
         frame,
         dpi=None,
@@ -742,6 +747,9 @@ impl PySession {
         exposures=None,
         focus=None,
         progress=None,
+        *,
+        ice_quality=None,
+        analog_gain=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn scan_frame(
@@ -761,10 +769,27 @@ impl PySession {
         #[gen_stub(override_type(type_repr = "typing.Optional[typing.Union[builtins.int, tuple[builtins.float, builtins.float], typing.Literal['auto', 'hold']]]", imports = ("builtins", "typing")))]
         focus: Option<Bound<'_, PyAny>>,
         progress: Option<Py<PyAny>>,
+        ice_quality: Option<&str>,
+        analog_gain: Option<(f64, f64, f64, f64)>,
     ) -> PyResult<PyScanResult> {
         let focus = focus_from(focus.as_ref())?;
         let frame = rect(frame);
         let metering = metering_from(film, format, base_density, lock_white_balance)?;
+        let clean = clean || ice_quality.is_some();
+        let ice_quality = match ice_quality.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("normal") => Quality::Normal,
+            Some("fine") => Quality::Fine,
+            Some(quality) => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown ICE quality {quality:?}; use 'normal' or 'fine'"
+                )));
+            }
+        };
+        let analog_gain = match analog_gain {
+            Some((master, red, green, blue)) => AnalogGain::new(master, [red, green, blue])
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            None => AnalogGain::default(),
+        };
         let locked = exposures.map(|by_name| {
             let mut e = Exposures::default();
             for (name, value) in by_name {
@@ -775,6 +800,15 @@ impl PySession {
 
         py.detach(move || {
             self.with(|session| {
+                let mut clean = clean;
+                if clean
+                    && session.capabilities().identity.model()
+                        == Some(crate::protocol::model::Model::Ls5000)
+                    && let Some(reason) = metering.film.ls5000_ice_warning()
+                {
+                    tracing::warn!("Digital ICE off. {reason}");
+                    clean = false;
+                }
                 let recipe = Recipe::new(
                     session.capabilities(),
                     dpi,
@@ -791,12 +825,17 @@ impl PySession {
                     clean,
                     focus,
                 };
-                let scanned = block_on(frame::scan_frame_with(
+                let scanned = block_on(frame::scan_frame_with_processing(
                     session,
                     &recipe,
                     frame,
                     options,
                     &mut buf,
+                    frame::Processing {
+                        ice_quality,
+                        analog_gain,
+                        ..Default::default()
+                    },
                     |phase, p| match phase {
                         Phase::Meter(pass) => report(&progress, "meter", pass, p),
                         Phase::Scan => report(&progress, "scan", 0, p),
