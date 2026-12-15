@@ -66,4 +66,8 @@ pub(super) fn click_at(pos: Pos2) -> Vec<Event> {
     events
 }
 
+mod capture;
+mod filmstrip;
+mod review;
+mod settings;
 mod workspace;
