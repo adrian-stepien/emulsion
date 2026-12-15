@@ -7,6 +7,7 @@ mod webusb;
 
 use super::{BoxFuture, Completion, Data, Error, MaybeSend, Sense, Status, Transport};
 use crate::protocol::cdbs::{Abort, TestUnitReady};
+use crate::protocol::model::Model;
 use crate::time::{Instant, sleep};
 use nusb::{
     DeviceInfo, Endpoint, Interface,
@@ -124,12 +125,44 @@ struct Pipes {
     #[cfg(target_arch = "wasm32")]
     late_out: Vec<u8>,
     /// We have to keep a handle to the interface here as the lifetime of the endpoints are attached to it
-    #[allow(dead_code)]
     interface: Interface,
+}
+
+/// USB identity and negotiated link speed, independent of the scanner's INQUIRY data.
+#[derive(Clone)]
+pub struct UsbInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub serial_number: Option<String>,
+    /// Signalling rate in bits per second, when reported by the host.
+    pub speed_bps: Option<u64>,
+}
+
+impl From<&DeviceInfo> for UsbInfo {
+    fn from(info: &DeviceInfo) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        let speed_bps = match info.speed() {
+            Some(nusb::Speed::Low) => Some(1_500_000),
+            Some(nusb::Speed::Full) => Some(12_000_000),
+            Some(nusb::Speed::High) => Some(480_000_000),
+            Some(nusb::Speed::Super) => Some(5_000_000_000),
+            Some(nusb::Speed::SuperPlus) => Some(10_000_000_000),
+            _ => None,
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let speed_bps = None;
+        Self {
+            vendor_id: info.vendor_id(),
+            product_id: info.product_id(),
+            serial_number: info.serial_number().map(str::to_owned),
+            speed_bps,
+        }
+    }
 }
 
 /// A USB-connected Nikon scanner
 pub struct UsbTransport {
+    info: UsbInfo,
     phases: Phases<Pipes>,
 }
 
@@ -259,6 +292,7 @@ impl UsbTransport {
             interface,
         };
         Ok(Self {
+            info: UsbInfo::from(&info),
             phases: Phases::new(link),
         })
     }
@@ -596,7 +630,54 @@ impl<L: Link> Phases<L> {
     }
 }
 
+fn ls5000_serial(bytes: &[u8]) -> Option<String> {
+    let [18, 3, chars @ ..] = bytes else {
+        return None;
+    };
+    let (pairs, tail) = chars.as_chunks::<2>();
+    if pairs.len() != 8
+        || !tail.is_empty()
+        || !pairs
+            .iter()
+            .all(|[c, high]| *high == 0 && c.is_ascii_graphic())
+    {
+        return None;
+    }
+    let serial: String = pairs.iter().map(|[c, _]| char::from(*c)).collect();
+    (serial != "00000000").then_some(serial)
+}
+
 impl Transport for UsbTransport {
+    fn read_usb_info(&mut self) -> BoxFuture<'_, Option<UsbInfo>> {
+        Box::pin(async move {
+            let mut info = self.info.clone();
+            if Model::from_usb(info.vendor_id, info.product_id) == Some(Model::Ls5000) {
+                // LS5kIFSpec, string descriptor 0303h. iSerialNumber is zero
+                // even on programmed units. macOS may supply a host ID instead.
+                use nusb::transfer::{ControlIn, ControlType, Recipient};
+                let request = ControlIn {
+                    control_type: ControlType::Standard,
+                    recipient: Recipient::Device,
+                    request: 6, // GET_DESCRIPTOR
+                    value: 0x0303,
+                    index: 0x0409,
+                    length: 18,
+                };
+                info.serial_number = settle(
+                    self.phases
+                        .link
+                        .interface
+                        .control_in(request, Duration::from_millis(600)),
+                )
+                .await
+                .ok()
+                .as_deref()
+                .and_then(ls5000_serial);
+            }
+            Some(info)
+        })
+    }
+
     fn max_transfer(&self) -> usize {
         // A cap on what one READ asks for, not a limit of the unit
         1024 * 1024
@@ -632,6 +713,18 @@ impl Transport for UsbTransport {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn nikon_optional_serial_needs_the_complete_string_descriptor() {
+        let mut data = *b"\x12\x030\x00A\x002\x003\x004\x005\x006\x007\x00";
+        assert_eq!(ls5000_serial(&data).as_deref(), Some("0A234567"));
+        assert_eq!(ls5000_serial(&data[..4]), None);
+        data[3] = 1;
+        assert_eq!(ls5000_serial(&data), None);
+        data[3] = 0;
+        data[1] = 2;
+        assert_eq!(ls5000_serial(&data), None);
+    }
 
     /// One step of the unit, in the order the handshake expects it
     #[derive(Debug)]

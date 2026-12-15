@@ -209,6 +209,11 @@ impl Transport for Closed {
 
 /// What one platform backend has to implement to carry a CDB and its data phase
 pub trait Transport: MaybeSend {
+    /// Read USB identity on request. Other transports have no USB descriptors.
+    fn read_usb_info(&mut self) -> BoxFuture<'_, Option<usb::UsbInfo>> {
+        Box::pin(async { None })
+    }
+
     /// The maximum size in bytes we can transfer in a single operation.
     fn max_transfer(&self) -> usize;
 
