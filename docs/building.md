@@ -31,9 +31,11 @@ Open **About Emulsion → Third-party licences** to read the notices offline. Th
 
 ## GitHub Actions
 
-[Build](https://github.com/adrian-stepien/emulsion/actions/workflows/build.yml) runs on branch pushes and pull requests. Apple Silicon runners build both Mac executables in parallel, cross-compiling the Intel version. The offline desktop and scanner tests run on Apple Silicon, Windows x64 and Linux x64.
+[Build](https://github.com/adrian-stepien/emulsion/actions/workflows/build.yml) runs on pushes to `master` and when you open, reopen or update a pull request. Pushing to a feature branch with an open PR triggers just the PR build. To test a branch before opening a PR, choose **Run workflow** and select the branch.
 
-Choose **Run workflow** to build and test on an Intel Mac too. Manual runs and version tags run fully optimised tests on all four platforms. Branch pushes and pull requests skip optimisation for the test binaries to save time. The packaged apps always use the release build. Tests that move film stay local.
+On pushes to `master` and pull requests, Apple Silicon runners build both Mac executables in parallel, cross-compiling the Intel version. Offline tests run on Apple Silicon, Windows x64 and Linux x64 with optimisation disabled for the test binaries.
+
+Manual runs and version tags also test on an Intel Mac and run fully optimised tests on all four platforms. The packaged apps always use the release build. Tests that move film stay local.
 
 Download a package and `SHA256SUMS` from **Artifacts** on the run page. GitHub keeps them for seven days.
 
