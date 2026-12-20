@@ -2324,7 +2324,9 @@ fn silverfast_batch_keeps_existing_tiffs_and_reports_a_bad_master() {
             .map(|name| folder.path().join(format!("{name}.dng")));
     write_test_master(&archived);
     let samples = [512u16, 128, 7];
-    for path in [&bad, &existing, &missing, &camera] {
+    let low = folder.path().join("low.dng");
+    let high = folder.path().join("high.dng");
+    for path in [&bad, &existing, &missing, &camera, &low, &high] {
         let mut encoder = TiffEncoder::new(File::create(path).unwrap()).unwrap();
         let mut rgb = encoder.extra_directory().unwrap();
         let pixels = rgb.write_data(&samples[..]).unwrap() as u32;
@@ -2343,9 +2345,11 @@ fn silverfast_batch_keeps_existing_tiffs_and_reports_a_bad_master() {
             .write_tag(Tag::SubIfd, child.offset)
             .unwrap();
         if path != &camera {
+            let dpi = if path == &low { 2000 } else { 4000 };
+            let xmp = format!("<scan Silverfast:ScanRes='{dpi}'/>");
             preview
                 .encoder()
-                .write_tag(Tag::Unknown(700), &b"<scan Silverfast:ScanRes='4000'/>"[..])
+                .write_tag(Tag::Unknown(700), xmp.as_bytes())
                 .unwrap();
         }
         preview.write_data(&[10; 3]).unwrap();
@@ -2461,13 +2465,13 @@ fn silverfast_batch_keeps_existing_tiffs_and_reports_a_bad_master() {
         film: Film::Negative,
         ice: None,
     };
-    let export = |sources| {
+    let export = |selection, sources| {
         pollster::block_on(handle(
             &mut None,
             Command::ExportHdri {
                 tiff_inputs: HashMap::new(),
                 sources,
-                selection: vec![missing.clone(), duplicate.clone()],
+                selection,
                 folder: output.clone(),
                 gamma: hdri::TiffGamma::Gamma22,
             },
@@ -2475,25 +2479,40 @@ fn silverfast_batch_keeps_existing_tiffs_and_reports_a_bad_master() {
         ))
         .unwrap()
     };
+    let pair = vec![missing.clone(), duplicate.clone()];
     let second_tiff = output.join("Other roll").join("missing.tiff");
     assert_eq!(
-        export(vec![(duplicate.clone(), settings)]),
+        export(pair.clone(), vec![(duplicate.clone(), settings)]),
         format!("Saved {}", second_tiff.display())
     );
     let second_bytes = fs::read(&second_tiff).unwrap();
     assert_eq!(
-        export(vec![
-            (missing.clone(), settings),
-            (duplicate.clone(), settings)
-        ]),
+        export(
+            pair.clone(),
+            vec![(missing.clone(), settings), (duplicate.clone(), settings)]
+        ),
         "1 TIFF saved · 1 existing kept"
     );
     assert!(!output.join("missing.tiff").exists());
     assert_eq!(fs::read(&second_tiff).unwrap(), second_bytes);
     assert_eq!(
-        export(vec![(duplicate.clone(), settings)]),
+        export(pair, vec![(duplicate, settings)]),
         format!("Kept existing {}", second_tiff.display())
     );
+
+    let hybrid = HdriSettings {
+        ice: Some(Mode::Hybrid),
+        ..settings
+    };
+    assert_eq!(
+        export(
+            vec![low.clone(), high.clone()],
+            vec![(low, hybrid), (high, hybrid)]
+        ),
+        "1 TIFF saved · 1 skipped (Hybrid needs 4000 dpi)"
+    );
+    assert!(!output.join("low.tiff").exists());
+    assert!(output.join("high.tiff").is_file());
 }
 
 #[test]
@@ -2959,11 +2978,11 @@ fn offline_rgbi_batch_matches_the_preview_and_preserves_sources() -> Result<()> 
     let settings = [
         HdriSettings {
             film: Film::Positive,
-            ice: Some(Quality::Normal),
+            ice: Some(Mode::Normal),
         },
         HdriSettings {
             film: Film::Negative,
-            ice: Some(Quality::Fine),
+            ice: Some(Mode::Fine),
         },
     ];
     let export = || {

@@ -5,10 +5,11 @@ use crate::scanner_info::ScannerInfo;
 use crate::{calibration, multi_exposure, roll, streaks};
 use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{ColorImage, Context as UiContext};
+#[cfg(test)]
+use nkscan::dust::Quality;
 use nkscan::transport::usb::UsbInfo;
 use nkscan::{
     device::{self, Device},
-    dust::Quality,
     error::Error,
     protocol::{
         caps::{Capabilities, film::FilmFormat, set_window::ScanMode},
@@ -204,7 +205,7 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HdriSettings {
     pub film: Film,
-    pub ice: Option<Quality>,
+    pub ice: Option<Mode>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,13 +218,13 @@ pub struct ScanNaming {
 impl HdriSettings {
     pub fn output_name(self, path: &Path) -> Result<std::ffi::OsString> {
         if raw_tiff::is_tiff(path) {
-            TiffIce::Override(self.ice().map(Mode::from)).filename(path)
+            TiffIce::Override(self.ice()).filename(path)
         } else {
             TiffIce::Saved.filename(path)
         }
     }
 
-    pub fn ice(self) -> Option<Quality> {
+    pub fn ice(self) -> Option<Mode> {
         self.ice
             .filter(|_| self.film.ls5000_ice_warning().is_none())
     }
@@ -2084,7 +2085,7 @@ fn export_tiff_batch<'a>(
                     export_capture(master, &tiff, ice, status, report)?;
                 }
                 BatchTiff::Imported(settings, gamma, input) => {
-                    let scan = match input {
+                    let mut scan = match input {
                         Some(input) => input.read(source)?,
                         None => read_master(source)?.scan,
                     };
@@ -2093,16 +2094,28 @@ fn export_tiff_batch<'a>(
                         "The file is now an Emulsion master"
                     );
                     report.check()?;
+                    let ice = settings.ice();
+                    if ice == Some(Mode::Hybrid) {
+                        ensure!(input.is_none(), "Hybrid requires a DNG");
+                        if !Mode::supports_hybrid(&scan) {
+                            return Ok(Export::WrongResolution);
+                        }
+                    }
                     report.emit(Event::FinishingFile(status));
+                    // Match the preview on linear samples, before TIFF gamma.
+                    if let Some(mode) = ice {
+                        mode.apply(&mut scan, settings.film)?;
+                        report.check()?;
+                    }
                     if input.is_some() {
                         scan.export_tiff_with_preview(
                             &tiff,
                             settings.film,
-                            settings.ice(),
+                            None,
                             hdri::TiffPreview { gamma, gain: None },
                         )
                     } else {
-                        scan.export_tiff(&tiff, settings.film, settings.ice(), gamma.value())
+                        scan.export_tiff(&tiff, settings.film, None, gamma.value())
                     }
                     .with_context(|| format!("exporting {}", tiff.display()))?;
                 }

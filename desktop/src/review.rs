@@ -185,6 +185,16 @@ impl Desktop {
                 .into();
             }
         }
+        let ready = !self.busy
+            && !self.show_ir
+            && !review.before_ice
+            && current.is_some()
+            && review.last_ice == current
+            && review
+                .opened
+                .as_ref()
+                .is_some_and(|o| o.images.changes.is_some());
+        repairs_button(ui, &mut self.studio.repairs, ready);
     }
 
     pub(super) fn saved_ice_controls(&mut self, ui: &mut Ui) {
@@ -245,17 +255,7 @@ impl Desktop {
                 }
                 button.on_hover_text(mode.help());
             }
-            if ui
-                .add_enabled(
-                    ready && has_map,
-                    egui::Button::selectable(ready && self.studio.repairs, "Repairs"),
-                )
-                .on_hover_text("Show repairs. Mint marks changes unique to Hybrid.")
-                .on_disabled_hover_text("Select After ICE to see changed pixels.")
-                .clicked()
-            {
-                self.studio.repairs = !self.studio.repairs;
-            }
+            repairs_button(ui, &mut self.studio.repairs, ready && has_map);
             ui.separator();
             if waiting {
                 ui.label(RichText::new("TIFF pending").color(MUTED));
@@ -467,6 +467,17 @@ impl Desktop {
     }
 }
 
+fn repairs_button(ui: &mut Ui, show: &mut bool, ready: bool) {
+    if ui
+        .add_enabled(ready, egui::Button::selectable(ready && *show, "Repairs"))
+        .on_hover_text("Show repairs. Mint marks changes unique to Hybrid.")
+        .on_disabled_hover_text("Select After ICE to see changed pixels.")
+        .clicked()
+    {
+        *show = !*show;
+    }
+}
+
 fn hdri_settings(ui: &mut Ui, review: &mut ScanReview) {
     let current = review.current_hdri_settings();
     if let Some(input) = review.tiff_inputs.get_mut(&review.paths[review.index]) {
@@ -501,13 +512,24 @@ fn hdri_settings(ui: &mut Ui, review: &mut ScanReview) {
     let film = film_choices(ui, current.map(|settings| settings.film), 250.);
     ui.separator();
     ui.label("Digital ICE");
-    let mut ice = current.map_or(Some(Quality::Normal), |settings| settings.ice);
+    let mut ice = current.map_or(film.map(|_| Mode::Normal), |settings| settings.ice);
     if let Some(reason) = film.and_then(Film::ls5000_ice_warning) {
         ui.colored_label(MUTED, "Off").on_hover_text(reason);
-    } else if film.is_some() {
-        ice_options(ui, &mut ice);
     } else {
-        ui.add_enabled_ui(false, |ui| ice_options(ui, &mut None));
+        ui.add_enabled_ui(film.is_some(), |ui| {
+            ui.selectable_value(&mut ice, None, "Off");
+            for mode in [Mode::Normal, Mode::Fine, Mode::Hybrid] {
+                if mode == Mode::Hybrid && !review.silverfast_hybrid() {
+                    // A roll can contain several resolutions with copied settings.
+                    if ice == Some(mode) {
+                        ui.colored_label(WARNING, "Hybrid needs 4000 dpi");
+                    }
+                    continue;
+                }
+                ui.selectable_value(&mut ice, Some(mode), mode.name())
+                    .on_hover_text(mode.help());
+            }
+        });
     }
     if let Some(film) = film {
         review
@@ -591,6 +613,9 @@ fn export_hdri_menu(ui: &mut Ui, review: &mut ScanReview, enabled: bool) -> Opti
             ui.label(RichText::new("16-bit RGB · full frame · original polarity").color(MUTED));
             if has_tiffs {
                 ui.colored_label(MUTED, "Existing files are skipped.");
+            }
+            if scoped && review.hdri_settings.values().any(|s| s.ice() == Some(Mode::Hybrid)) {
+                ui.colored_label(MUTED, "Hybrid exports 4000 dpi scans only.");
             }
             if current_is_hdri {
                 let label = if scoped {

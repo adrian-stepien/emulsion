@@ -79,13 +79,15 @@ impl Mode {
         }
     }
 
+    // SilverFast DNGs have no Emulsion metadata. Their film type comes from
+    // the review controls and is checked in process() before any correction.
     pub fn supports_hybrid(scan: &hdri::Scan) -> bool {
         scan.dpi == 4000
             && !scan.ir.is_empty()
             && scan
                 .metadata
                 .as_ref()
-                .is_some_and(|m| matches!(m.film, Film::Negative | Film::Positive))
+                .is_none_or(|m| matches!(m.film, Film::Negative | Film::Positive))
     }
 
     pub fn apply(self, scan: &mut hdri::Scan, film: Film) -> Result<()> {
@@ -103,7 +105,7 @@ impl Mode {
         }
         ensure!(
             self != Self::Hybrid || Self::supports_hybrid(scan),
-            "Hybrid requires a 4000 dpi Emulsion colour negative or slide with infrared"
+            "Hybrid requires a 4000 dpi colour negative or slide with infrared"
         );
         let raw = (track || self == Self::Hybrid).then(|| scan.rgb.clone());
         scan.clean_rgb(film, self.base_quality())?;

@@ -1669,13 +1669,9 @@ fn hdri_review_keeps_settings_per_scan_and_invalidates_old_ice() {
     desktop.review.as_mut().unwrap().nkscan_paths.clear();
     render(&mut desktop, click(&rendered, "After ICE"));
     assert!(commands.try_recv().is_err(), "don't guess the film type");
-    desktop.review.as_mut().unwrap().hdri_settings.insert(
-        master.clone(),
-        HdriSettings {
-            film: Film::Negative,
-            ice: Some(Quality::Normal),
-        },
-    );
+    render(&mut desktop, click(&rendered, "Negative"));
+    let rendered = render(&mut desktop, Vec::new());
+    render(&mut desktop, click(&rendered, "Hybrid"));
     let original = desktop.current_images().unwrap().rgb.id();
     let rendered = render(&mut desktop, Vec::new());
     let before = viewport(&rendered);
@@ -1683,39 +1679,56 @@ fn hdri_review_keeps_settings_per_scan_and_invalidates_old_ice() {
         matches!(&shape.shape, egui::epaint::Shape::Text(text)
             if text.galley.text() == "Imported.dng · Negative" && (text.pos.x - before.left()).abs() <= 1.0)
     }));
+    render(&mut desktop, click(&rendered, "Repairs"));
+    assert!(!desktop.studio.repairs);
     render(&mut desktop, click(&rendered, "After ICE"));
-    let normal = IceReview::Imported(Film::Negative, Quality::Normal, None);
+    let hybrid = IceReview::Imported(Film::Negative, Mode::Hybrid, None);
     assert!(
-        matches!(commands.try_recv().unwrap(), Command::ReviewIce(path, mode, _) if path == master && mode == normal)
+        matches!(commands.try_recv().unwrap(), Command::ReviewIce(path, mode, _) if path == master && mode == hybrid)
     );
 
+    let mut scan = nkscan::scan::hdri::Scan {
+        dimensions: (size[0] as u32, size[1] as u32),
+        dpi: 4000,
+        rgb: [32000, 40000, 35000].map(|v| vec![v; size[0] * size[1]]),
+        ir: vec![49000; size[0] * size[1]],
+        metadata: None,
+    };
     results
         .send(scanner::Event::ReviewedIce(
             master.clone(),
             preview::Rgb {
-                changes: None,
+                changes: Mode::Hybrid
+                    .process(&mut scan, Film::Negative, true)
+                    .unwrap(),
                 image: egui::ColorImage::filled(size, Color32::RED),
                 positive: None,
             },
-            normal,
+            hybrid,
         ))
         .unwrap();
     results
-        .send(scanner::Event::Done("Normal ICE preview ready".into()))
+        .send(scanner::Event::Done("Hybrid ICE preview ready".into()))
         .unwrap();
     desktop.handle_events(&ctx);
     let corrected = desktop.current_images().unwrap().rgb.id();
     assert_ne!(corrected, original);
     let rendered = render(&mut desktop, Vec::new());
+    render(&mut desktop, click(&rendered, "Repairs"));
+    let overlay = render(&mut desktop, Vec::new());
+    assert!(visible_label(&overlay, "All changes").is_some());
+    render(&mut desktop, click(&overlay, "Repairs"));
+    assert!(visible_label(&render(&mut desktop, Vec::new()), "All changes").is_none());
+    assert!(commands.try_recv().is_err());
     render(&mut desktop, click(&rendered, "Fine"));
     let review = desktop.review.as_ref().unwrap();
     assert_eq!(
         review.current_hdri_settings().unwrap().ice,
-        Some(Quality::Fine)
+        Some(Mode::Fine)
     );
     assert!(!review.before_ice);
     assert_eq!(desktop.current_images().unwrap().rgb.id(), corrected);
-    let fine = IceReview::Imported(Film::Negative, Quality::Fine, None);
+    let fine = IceReview::Imported(Film::Negative, Mode::Fine, None);
     assert!(
         matches!(commands.try_recv().unwrap(), Command::ReviewIce(path, mode, _) if path == master && mode == fine)
     );
@@ -1808,18 +1821,18 @@ fn hdri_review_keeps_settings_per_scan_and_invalidates_old_ice() {
         slide,
         HdriSettings {
             film: Film::Positive,
-            ice: Some(Quality::Normal),
+            ice: Some(Mode::Normal),
         },
     );
     assert!(matches!(
         review.ice_preview(),
-        Some(IceReview::Imported(Film::Positive, Quality::Normal, None))
+        Some(IceReview::Imported(Film::Positive, Mode::Normal, None))
     ));
     assert_eq!(
         review.hdri_settings[&master],
         HdriSettings {
             film: Film::Negative,
-            ice: Some(Quality::Fine)
+            ice: Some(Mode::Fine)
         }
     );
 }
@@ -1969,6 +1982,8 @@ fn infrared_tiff_review_copies_settings_and_keeps_each_scans_resolution() {
     press(&mut desktop, "Kodachrome");
     assert!(desktop.review.as_ref().unwrap().ice_preview().is_none());
     press(&mut desktop, "Kodachrome");
+    assert!(visible_label(&render(&mut desktop, vec![]), "Hybrid").is_none());
+    assert!(visible_label(&render(&mut desktop, vec![]), "Repairs").is_some());
     press(&mut desktop, "Fine");
     press(&mut desktop, "Export TIFF copies…");
     press(&mut desktop, "Apply to remaining TIFFs in this folder");
@@ -1976,7 +1991,7 @@ fn infrared_tiff_review_copies_settings_and_keeps_each_scans_resolution() {
     assert!(visible_label(&frame, "3 of 4 scans ready").is_some());
     let review = desktop.review.as_ref().unwrap();
     assert_eq!(review.hdri_settings.len(), 3);
-    assert_eq!(review.hdri_settings[&paths[1]].ice(), Some(Quality::Fine));
+    assert_eq!(review.hdri_settings[&paths[1]].ice(), Some(Mode::Fine));
     assert_eq!(review.tiff_inputs[&paths[1]].dpi, Some(2000));
     assert_eq!(review.tiff_inputs[&paths[2]].dpi, Some(4000));
     assert!(review.tiff_inputs[&paths[3]].dpi.is_none());
@@ -1988,7 +2003,7 @@ fn infrared_tiff_review_copies_settings_and_keeps_each_scans_resolution() {
     assert_eq!(path, paths[0]);
     assert!(matches!(
         mode,
-        IceReview::Imported(Film::Positive, Quality::Fine, Some(4000))
+        IceReview::Imported(Film::Positive, Mode::Fine, Some(4000))
     ));
 }
 

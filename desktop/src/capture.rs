@@ -570,12 +570,6 @@ fn capture_segments<T: PartialEq, const N: usize>(
         });
 }
 
-pub(super) fn ice_options(ui: &mut Ui, selected: &mut Option<Quality>) {
-    for quality in [None, Some(Quality::Normal), Some(Quality::Fine)] {
-        ui.selectable_value(selected, quality, ice_name(quality.map(Mode::from)));
-    }
-}
-
 pub(super) fn gamma_options(ui: &mut Ui, selected: &mut TiffGamma) {
     ui.selectable_value(selected, TiffGamma::Gamma22, "2.2");
     ui.selectable_value(selected, TiffGamma::Linear, "1.0 · Linear");

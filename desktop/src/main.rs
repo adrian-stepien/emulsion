@@ -29,7 +29,7 @@ mod viewport;
 
 use capture::{
     TIFF_GAMMA_HELP, capture_channels, capture_choices, dual_exposure_control, film_choices,
-    film_name, focus_controls, gamma_options, ice_name, ice_options, independent_rgb_control,
+    film_name, focus_controls, gamma_options, ice_name, independent_rgb_control,
     resolution_control, sampling_controls, two_line_control,
 };
 use chrome::{action_button, settings_menu};
@@ -639,16 +639,28 @@ impl ScanReview {
         self.hdri_settings.get(self.path()).copied()
     }
 
+    fn silverfast_hybrid(&self) -> bool {
+        self.opened.as_ref().is_some_and(|opened| {
+            opened.format == ScanFormat::SilverFastDng
+                && opened.images.dpi == Some(4000)
+                && opened.images.ir.is_some()
+        })
+    }
+
     fn ice_preview(&self) -> Option<IceReview> {
         let opened = self.opened.as_ref()?;
         if opened.format.imported() {
             let settings = self.current_hdri_settings()?;
+            let mode = settings.ice()?;
+            if mode == Mode::Hybrid && !self.silverfast_hybrid() {
+                return None;
+            }
             let dpi = if opened.format == ScanFormat::RgbiTiff {
                 Some(self.tiff_inputs.get(self.path())?.dpi?)
             } else {
                 None
             };
-            Some(IceReview::Imported(settings.film, settings.ice()?, dpi))
+            Some(IceReview::Imported(settings.film, mode, dpi))
         } else {
             opened.nkscan_ice.map(IceReview::Nkscan)
         }

@@ -6,7 +6,7 @@ Choose **Open scans…** or drag files onto Emulsion. You can leave the scanner 
 | --- | --- | --- |
 | [Emulsion or nkscan DNG](#emulsion-and-nkscan-dng) with infrared | Normal, Fine or [Hybrid at 4000 dpi](scanning.md#normal-vs-hybrid) | Saved crop and gamma |
 | Emulsion or nkscan RGB-only DNG | Off | Saved crop and gamma |
-| [SilverFast 64-bit HDRi DNG](#silverfast-hdri-dng) | Normal or Fine | Full frame, your choice of gamma |
+| [SilverFast 64-bit HDRi DNG](#silverfast-hdri-dng) | Normal, Fine or [Hybrid at 4000 dpi](scanning.md#normal-vs-hybrid) | Full frame, your choice of gamma |
 | [VueScan 64-bit RGBI TIFF](#vuescan-rgbi-tiff) | Normal or Fine | New 16-bit copy |
 | [16-bit RGB TIFF with separate infrared](#other-tiff-files) | Normal or Fine | New 16-bit copy |
 | [Other TIFFs](#other-tiff-files) | No | No |
@@ -30,7 +30,7 @@ New DNGs identify the scanner so Emulsion can use the same ICE processing when y
 
 With [dual exposure](scanning.md#dual-exposure), the DNG contains one merged 16-bit RGB image and any infrared from the base scan. Emulsion records the base exposure times and the actual second-pass increase (+1 or +2 EV). The comparison views are 8-bit previews. You can change ICE later, but you cannot redo the merge from those previews. When Adaptive skips the second pass, the file is a normal single scan.
 
-Open one DNG to [compare ICE settings](scanning.md#change-ice-after-scanning). For a whole roll, [choose Normal, Fine or Hybrid once](scanning.md#batch-tiff-export) and export the TIFFs to a new folder. Hybrid needs a 4000 dpi colour negative or E-6 slide with infrared. SilverFast and VueScan imports support Normal and Fine.
+Open one DNG to [compare ICE settings](scanning.md#change-ice-after-scanning). For a whole roll, [choose Normal, Fine or Hybrid once](scanning.md#batch-tiff-export) and export the TIFFs to a new folder. Hybrid needs a 4000 dpi colour negative or E-6 slide with infrared.
 
 ## SilverFast HDRi DNG
 
@@ -39,9 +39,10 @@ Start with the original [64-bit colour HDRi](https://www.silverfast.com/about-si
 ### Clean one frame
 
 1. Open the DNG. Select **Negative** for C-41 or **Slide** for E-6.
-2. Choose **Normal**. Compare **Before ICE** and **After ICE** at **100%**. Try **Fine** for less sharpening.
-3. Choose **Export HDRi to TIFF…** and set the gamma. For dust removal with linear output, use **1.0 · Linear**.
-4. Click **Choose folder and export…** or **Export this scan…** if several files are open.
+2. Choose **Normal**. Compare **Before ICE** and **After ICE** at **100%**. Try **Fine** for less sharpening. At 4000 dpi, try [**Hybrid**](scanning.md#normal-vs-hybrid) for thin scratches that Normal missed.
+3. In **After ICE**, click **Repairs** to see stronger changes in pink and pixels where Hybrid differs from Normal in mint. Select **All changes** to include smaller corrections. The overlay only affects the preview.
+4. Choose **Export HDRi to TIFF…** and set the gamma. For dust removal with linear output, use **1.0 · Linear**.
+5. Click **Choose folder and export…** or **Export this scan…** if several files are open.
 
 `Slide_01.dng` produces `Slide_01.tiff` at the original size, resolution and polarity. The DNG stays untouched.
 
@@ -53,7 +54,7 @@ Open the DNGs together. Set the film type and ICE on the first scan, then open *
 
 For a roll of the same film, choose **Copy film type and ICE within this roll folder**. This fills in the five unassigned scans above. For mixed film types, use **Set film type for scan N…** instead.
 
-Choose the gamma, click **Export 6 HDRi scans…** and pick a folder. Existing TIFFs are skipped, so use different folders when comparing Normal and Fine.
+Choose the gamma, click **Export 6 HDRi scans…** and pick a folder. Emulsion skips existing TIFFs, so use a new folder when comparing ICE settings. If you copy **Hybrid** to a mixed-resolution roll, Emulsion exports only the 4000 dpi scans and reports how many it skipped.
 
 ### HDRi import requirements
 

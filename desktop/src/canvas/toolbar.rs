@@ -125,7 +125,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|o| o.saved_tiff.is_some())
             || review.tiff_inputs.contains_key(review.path())
-            || (width < 1060.0 && !review.hdri_paths.is_empty())
+            || (width < 1120.0 && !review.hdri_paths.is_empty())
             || width < 740.0;
         let tools_width = width - ZOOM_WIDTH - ui.spacing().item_spacing.x;
         ui.horizontal(|ui| {

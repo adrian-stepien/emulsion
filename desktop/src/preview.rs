@@ -174,14 +174,13 @@ fn windows_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IceReview {
     Nkscan(Mode),
-    Imported(Film, Quality, Option<u32>),
+    Imported(Film, Mode, Option<u32>),
 }
 
 impl IceReview {
     pub fn quality(self) -> Mode {
         match self {
-            Self::Nkscan(mode) => mode,
-            Self::Imported(_, quality, _) => quality.into(),
+            Self::Nkscan(mode) | Self::Imported(_, mode, _) => mode,
         }
     }
 }
@@ -636,9 +635,10 @@ pub(crate) fn read_dng(
 
 pub fn review_ice(path: &Path, mode: IceReview, expected: ScanVersion) -> Result<Rgb> {
     let (mut master, gain) = if raw_tiff::is_tiff(path) {
-        let IceReview::Imported(_, _, dpi) = mode else {
+        let IceReview::Imported(_, quality, dpi) = mode else {
             bail!("Choose a film type for this TIFF");
         };
+        ensure!(quality != Mode::Hybrid, "Hybrid requires a DNG");
         (
             raw_tiff::Input {
                 version: expected,
