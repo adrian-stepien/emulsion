@@ -128,6 +128,8 @@ struct FileVersion {
     created: Option<SystemTime>,
     #[cfg(unix)]
     file_id: (u64, u64),
+    #[cfg(windows)]
+    file_id: Option<(u64, [u8; 16])>,
 }
 
 impl FileVersion {
@@ -142,8 +144,31 @@ impl FileVersion {
             created: metadata.created().ok(),
             #[cfg(unix)]
             file_id: (metadata.dev(), metadata.ino()),
+            #[cfg(windows)]
+            file_id: windows_file_id(file),
         })
     }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // The file stays open and FileIdInfo writes one FILE_ID_INFO into this buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    // Keep size and timestamp checks on filesystems that don't provide file IDs.
+    (ok != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

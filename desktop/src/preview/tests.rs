@@ -615,7 +615,18 @@ fn raw_tiff_uses_only_aligned_16_bit_infrared_and_tracks_sidecar_changes() -> Re
     assert_eq!(scan.dpi, 2000);
     std::fs::rename(&ir, dir.path().join("old.tif"))?;
     TiffEncoder::new(File::create(&ir)?)?.write_image::<colortype::Gray16>(2, 1, &[3, 4])?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        // Reproduce a same-size replacement within one clock tick on every run.
+        let old = input.version.infrared.unwrap();
+        let times = std::fs::FileTimes::new()
+            .set_created(old.created.unwrap())
+            .set_modified(old.modified.unwrap());
+        File::options().write(true).open(&ir)?.set_times(times)?;
+    }
     assert!(input.read(&source).is_err());
+    assert_eq!(raw_tiff::Source::open(&source)?.read(None)?.0.ir, [3, 4]);
 
     let page = dir.path().join("mask.tiff");
     let mut encoder = TiffEncoder::new(File::create(&page)?)?;
